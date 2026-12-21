@@ -16,6 +16,16 @@ with open(os.path.join(SRC, "Payhip上架填写表.csv"), encoding="utf-8-sig") 
             continue
         rows.append(r)
 
+# Load real Waffo checkout links (id -> url) so each card has a Buy button.
+checkout = {}
+CK_FILE = os.path.join(SRC, "Waffo上架配置", "checkout_links.txt")
+if os.path.exists(CK_FILE):
+    with open(CK_FILE, encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split("|")
+            if len(parts) >= 5:
+                checkout[parts[0]] = parts[4]
+
 cover_map = {str(i).zfill(2): "%02d_首图_场景.png" % i for i in range(1, 10)}
 img_dir = os.path.join(SRC, "产品PDF", "Etsy首图成品")
 for num, fn in cover_map.items():
@@ -60,8 +70,9 @@ for r in rows:
           <li>Print at home, cut &amp; layer into journals</li>
           <li>Personal use, unlimited prints</li>
         </ul>
+        <a class="buy" href="__BUY__" target="_blank" rel="noopener">Get this pack →</a>
       </div>
-    </article>""".replace("__IMG__", img_tag).replace("__NAME__", esc(name)).replace("__DESC__", desc).replace("__PRICE__", esc(price)))
+    </article>""".replace("__IMG__", img_tag).replace("__NAME__", esc(name)).replace("__DESC__", desc).replace("__PRICE__", esc(price)).replace("__BUY__", checkout.get(num, "#shop")))
 
 products_html = "\n".join(cards)
 
@@ -94,6 +105,8 @@ h2{font-size:32px;border-bottom:2px solid var(--line);padding-bottom:12px;margin
 .meta{display:flex;justify-content:space-between;align-items:center;margin:12px 0}
 .price{font-size:24px;color:var(--sepia);font-weight:bold}.onetime{font-size:12px;color:var(--sage);text-transform:uppercase;letter-spacing:.5px}
 .includes{margin:0;padding-left:18px;font-size:13px;color:#6b6357}.includes li{margin:3px 0}
+.buy{display:block;text-align:center;background:var(--sepia);color:#fff;text-decoration:none;padding:11px;border-radius:4px;margin-top:16px;font-size:15px}
+.buy:hover{background:#6f583c}
 .how{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:24px;margin-top:20px}
 .how div{text-align:center;padding:20px}.how .n{font-size:34px;color:var(--sepia)}
 footer{background:var(--ink);color:var(--cream);padding:40px 6vw;text-align:center;font-size:14px}
