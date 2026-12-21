@@ -18,12 +18,14 @@ with open(os.path.join(SRC, "Payhip上架填写表.csv"), encoding="utf-8-sig") 
 
 # Load real Waffo checkout links (id -> url) so each card has a Buy button.
 checkout = {}
-CK_FILE = os.path.join(SRC, "Waffo上架配置", "checkout_links.txt")
+CK_TEST = os.path.join(SRC, "Waffo上架配置", "checkout_links.txt")
+CK_PROD = os.path.join(SRC, "Waffo上架配置", "checkout_links_prod.txt")
+CK_FILE = CK_PROD if os.path.exists(CK_PROD) else CK_TEST
 if os.path.exists(CK_FILE):
     with open(CK_FILE, encoding="utf-8") as f:
         for line in f:
             parts = line.strip().split("|")
-            if len(parts) >= 5:
+            if len(parts) >= 5 and parts[4].startswith("https://"):
                 checkout[parts[0]] = parts[4]
 
 cover_map = {str(i).zfill(2): "%02d_首图_场景.png" % i for i in range(1, 10)}
