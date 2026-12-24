@@ -148,7 +148,7 @@ footer a{color:var(--cream);margin:0 12px}footer .em{margin-top:12px}
     <h1>Vintage ephemera for the art of junk journaling.</h1>
     <p>Printable label packs, ticket stubs, specimen cards and decorative paper for junk journals, scrapbooks, collage and slow crafting. Designed in warm sepia, sage and indigo palettes. Download instantly and print at home.</p>
     <a class="cta" href="#shop">Browse the collection</a>
-    <a class="cta alt" href="https://pancake.waffo.ai/store/supper-swap-qcnykv9e/product/PROD_1YYHSWPX8ZwvB02AOici13?success_url=https%3A%2F%2Fmjphd66-alt.github.io%2Fvintage-paper-store%2Fdownload%2F00.html" target="_blank" rel="noopener">Get a free sample</a>
+    <a class="cta alt" href="download-00.html">Get a free sample</a>
   </div>
   <div class="hero-img"><img src="assets/hero.jpg" alt="Vintage botanical apothecary printables laid out on a desk"></div>
 </div>
