@@ -94,6 +94,16 @@ INDEX_TPL = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Vintage Paper Co. — Printable Ephemera for Junk Journals</title>
 <meta name="description" content="Printable vintage ephemera and junk journal supplies. Instant PDF downloads for collage, scrapbooking, and creative journaling.">
+<link rel="canonical" href="https://mjphd66-alt.github.io/vintage-paper-store/">
+<link rel="sitemap" type="application/xml" href="sitemap.xml">
+<meta property="og:site_name" content="Vintage Paper Co.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://mjphd66-alt.github.io/vintage-paper-store/">
+<meta property="og:title" content="Vintage Paper Co. — Printable Ephemera for Junk Journals">
+<meta property="og:description" content="Nine instant-download vintage printables for junk journals, scrapbooks and collage. One-time purchase, US Letter 300 DPI.">
+<meta property="og:image" content="https://mjphd66-alt.github.io/vintage-paper-store/assets/hero.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://mjphd66-alt.github.io/vintage-paper-store/assets/hero.jpg">
 <style>
 :root{--ink:#2b2622;--cream:#f6f0e4;--sepia:#8a6f4e;--sage:#7c8b6f;--line:#ddd2bd;--bg:#fffdf8}
 *{box-sizing:border-box}body{margin:0;font-family:Georgia,'Times New Roman',serif;color:var(--ink);background:var(--bg);line-height:1.65}
@@ -243,6 +253,16 @@ PRIVACY_TPL = """<!doctype html><html lang="en"><head><meta charset="utf-8"><met
 
 with open(os.path.join(BASE, "privacy.html"), "w", encoding="utf-8") as f:
     f.write(PRIVACY_TPL.replace("__STYLE__", COMMON_STYLE).replace("__EMAIL__", EMAIL))
+
+# Keep paid PDFs out of search indexes so buyers cannot bypass checkout.
+with open(os.path.join(BASE, "robots.txt"), "w", encoding="utf-8") as f:
+    f.write("User-agent: *\nDisallow: /download\nSitemap: %s/sitemap.xml\n" % SITE_BASE)
+
+with open(os.path.join(BASE, "sitemap.xml"), "w", encoding="utf-8") as f:
+    f.write('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n')
+    for path in ("", "terms.html", "privacy.html"):
+        f.write("  <url><loc>%s/%s</loc></url>\n" % (SITE_BASE, path))
+    f.write("</urlset>\n")
 
 print("Generated HTML:", [f for f in os.listdir(BASE) if f.endswith('.html')])
 print("Assets:", len(os.listdir(ASSETS)), "files")
