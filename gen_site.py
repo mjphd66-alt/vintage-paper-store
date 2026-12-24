@@ -16,17 +16,26 @@ with open(os.path.join(SRC, "Payhip上架填写表.csv"), encoding="utf-8-sig") 
             continue
         rows.append(r)
 
-# Load real Waffo checkout links (id -> url) so each card has a Buy button.
-checkout = {}
-CK_TEST = os.path.join(SRC, "Waffo上架配置", "checkout_links.txt")
-CK_PROD = os.path.join(SRC, "Waffo上架配置", "checkout_links_prod.txt")
-CK_FILE = CK_PROD if os.path.exists(CK_PROD) else CK_TEST
-if os.path.exists(CK_FILE):
-    with open(CK_FILE, encoding="utf-8") as f:
-        for line in f:
-            parts = line.strip().split("|")
-            if len(parts) >= 5 and parts[4].startswith("https://"):
-                checkout[parts[0]] = parts[4]
+# Permanent Waffo product purchase links (never expire; API checkout sessions expire in 24h).
+# Buyer opens the product link -> Waffo creates a fresh checkout session server-side.
+STORE_SLUG = "supper-swap-qcnykv9e"
+PRODUCT_IDS = {
+    "01": "PROD_6A4RhD9L4DAlG6A3bDNCXK",
+    "02": "PROD_43lJ9Dbp0gfvv3CwnDsnbD",
+    "03": "PROD_3tlct2F8mjDk33POdS0XM2",
+    "04": "PROD_1hkt4g0S3ViFEL2FNYUwdF",
+    "05": "PROD_2FIvcGpsZLj5E0mdmoSPEU",
+    "06": "PROD_4GQbPNB3hCYbE6WdhNcNWb",
+    "07": "PROD_0bpuB9MH0vTePH3bZomI1A",
+    "08": "PROD_2qVs60t4TEO8gVpPt282xG",
+    "09": "PROD_0S5IwGau5fNXlmmzVdyrRS",
+}
+SITE_BASE = "https://mjphd66-alt.github.io/vintage-paper-store"
+checkout = {
+    num: "https://pancake.waffo.ai/store/%s/product/%s?success_url=%s/download/%s.html"
+    % (STORE_SLUG, pid, SITE_BASE, num)
+    for num, pid in PRODUCT_IDS.items()
+}
 
 cover_map = {str(i).zfill(2): "%02d_首图_场景.png" % i for i in range(1, 10)}
 img_dir = os.path.join(SRC, "产品PDF", "Etsy首图成品")
