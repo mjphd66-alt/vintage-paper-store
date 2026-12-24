@@ -1,0 +1,3 @@
+User-agent: *
+Disallow: /download
+Sitemap: https://mjphd66-alt.github.io/vintage-paper-store/sitemap.xml
