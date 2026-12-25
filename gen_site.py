@@ -83,7 +83,7 @@ for r in rows:
         </ul>
         <a class="buy" href="__BUY__" target="_blank" rel="noopener">Get this pack →</a>
       </div>
-    </article>""".replace("__IMG__", img_tag).replace("__NAME__", esc(name)).replace("__DESC__", desc).replace("__PRICE__", esc(price)).replace("__BUY__", checkout.get(num, "#shop")))
+    </article>""".replace("__IMG__", img_tag).replace("__NAME__", '<a href="p/%s.html" style="color:inherit;text-decoration:none">%s</a>' % (num, esc(name))).replace("__DESC__", desc).replace("__PRICE__", esc(price)).replace("__BUY__", checkout.get(num, "#shop")))
 
 products_html = "\n".join(cards)
 
