@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE TABLE IF NOT EXISTS holds (order_id TEXT PRIMARY KEY);
 """
-EVENTS = {"checkout.completed", "order.completed", "refund.succeeded", "chargeback.filed"}
+EVENTS = {"checkout.expired", "checkout.completed", "order.completed", "refund.succeeded", "chargeback.filed"}
 
 
 def require(condition):
@@ -106,13 +106,17 @@ def optional_id(value):
 # A review is evidence of a signed notification, never permission to deliver.
 # A corrected, fully matched pair can resolve it without erasing the audit trail.
 RECEIPTS = """
-SELECT sales.*,
+SELECT sales.*, x.first_seen AS expired_at, x.restart_ref,
     EXISTS(SELECT 1 FROM holds WHERE order_id=coalesce(sales.paid_order,sales.checkout_order)) AS blocked,
     (granted IS NULL AND ((sales.payment IS NOT NULL AND proof.ref IS NULL)
+      OR EXISTS(SELECT 1 FROM checkout_expiries parent JOIN sales prior ON prior.ref=parent.ref
+        WHERE parent.restart_ref=sales.ref AND (prior.checkout_order IS NOT NULL OR prior.paid_order IS NOT NULL
+          OR EXISTS(SELECT 1 FROM payment_reviews v WHERE v.ref=prior.ref)))
       OR EXISTS(SELECT 1 FROM payment_reviews r
         WHERE r.ref=sales.ref OR r.order_id=coalesce(sales.paid_order,sales.checkout_order)))) AS review,
     proof.tax_cents, proof.charged_cents
-FROM sales LEFT JOIN settlement_evidence proof
+FROM sales LEFT JOIN checkout_expiries x ON x.ref=sales.ref
+LEFT JOIN settlement_evidence proof
     ON proof.ref=sales.ref AND proof.payment=sales.payment AND proof.order_id=sales.paid_order
 """
 
@@ -124,6 +128,7 @@ class Ledger:
             db.executescript(SCHEMA)
             db.executescript(Path(__file__).with_name("reviews.sql").read_text(encoding="utf-8"))
             db.executescript(Path(__file__).with_name("archives.sql").read_text(encoding="utf-8"))
+            db.executescript(Path(__file__).with_name("expiry.sql").read_text(encoding="utf-8"))
             db.execute("INSERT OR IGNORE INTO identity VALUES(1,?,?)", (store, mode))
             require(tuple(db.execute("SELECT store,mode FROM identity").fetchone()) == (store, mode))
 
@@ -138,8 +143,23 @@ class Ledger:
         finally:
             db.close()
 
-    def register(self, ref, session, browser, sku, offer, now, archive=None):
+    def claim_restart(self, prior, ref):
+        # Recheck under the write lock before contacting the provider. On an
+        # ambiguous provider failure leave the claim intact for reconciliation.
         with self.transaction() as db:
+            row = db.execute(RECEIPTS + " WHERE sales.ref=?", (prior["ref"],)).fetchone()
+            if row != prior:
+                return False
+            return db.execute("""UPDATE checkout_expiries SET restart_ref=?
+                WHERE ref=? AND restart_ref IS NULL""", (ref, prior["ref"])).rowcount == 1
+
+    def register(self, ref, session, browser, sku, offer, now, archive=None, restart=None):
+        with self.transaction() as db:
+            if restart:
+                prior = db.execute(RECEIPTS + " WHERE sales.ref=?", (restart,)).fetchone()
+                if (not prior or prior["restart_ref"] != ref or prior["review"] or prior["granted"]
+                        or prior["paid_order"] or prior["checkout_order"] or prior["payment"]):
+                    raise sqlite3.IntegrityError("Checkout changed during restart")
             db.execute("""INSERT INTO sales(ref,session,browser,sku,product,title,usd,created)
                           VALUES(?,?,?,?,?,?,?,?)""",
                        (ref, session, browser, sku, offer.product, offer.title, str(offer.price), now))
@@ -202,6 +222,34 @@ class Ledger:
         order = optional_id(data.get("orderId"))
         event = optional_id(envelope.get("eventId"))
         with self.transaction() as db:
+            if kind == "checkout.expired":
+                # Keep expiry separate from payment. A conflicting repeat must
+                # still block restart, even after a valid no-order event.
+                session = optional_id(data.get("sessionId"))
+                entity = optional_id(envelope.get("id"))
+                if not event or not entity == event == session:
+                    # Never choose a winner among conflicting session IDs.
+                    # Each affected receipt records only its own reference.
+                    db.execute("""INSERT OR IGNORE INTO payment_reviews
+                        (store,mode,ref,order_id,kind,event,reason,first_seen)
+                        SELECT ?,?,ref,'',?,session,'expiry_conflict',? FROM sales
+                        WHERE session IN (?,?,?) AND granted IS NULL""",
+                        (self.store, self.mode, kind, now, entity, event, session))
+                    return 202
+                row = db.execute("SELECT ref,granted FROM sales WHERE session=?", (session,)).fetchone()
+                require(row is not None)
+                if row["granted"] is not None:
+                    return 200
+                valid = data.get("status") == "expired" and set(data) == {"sessionId", "status", "orderId"}
+                if valid and data["orderId"] is None:
+                    db.execute("INSERT OR IGNORE INTO checkout_expiries(ref,first_seen) VALUES(?,?)",
+                               (row["ref"], now))
+                    return 200
+                reason = "expiry_order" if valid and order else "expiry_conflict"
+                db.execute("""INSERT OR IGNORE INTO payment_reviews
+                    (store,mode,ref,order_id,kind,event,reason,first_seen) VALUES(?,?,?,?,?,?,?,?)""",
+                    (self.store, self.mode, row["ref"], order if valid else "", kind, event, reason, now))
+                return 202
             if event and db.execute("SELECT 1 FROM events WHERE kind=? AND event=?", (kind, event)).fetchone():
                 # Old pending payments have no validated tax breakdown. They
                 # need a complete signed payment again, never just a late session.

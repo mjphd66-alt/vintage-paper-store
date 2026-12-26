@@ -244,6 +244,9 @@ class Flow(unittest.TestCase):
     def test_reversal_before_or_after_payment(self):
         for kind in ["refund.succeeded", "chargeback.filed"]:
             for early in [False, True]:
+                # Each reversal belongs to an independent buyer. A recent hold
+                # prevents another same-offer checkout in the original browser.
+                self.client = self.app.test_client()
                 self.start()
                 reversal = {"eventType": kind, "eventId": secrets.token_hex(16),
                             "data": {"orderId": self.paid["data"]["orderId"],
@@ -264,6 +267,8 @@ class Flow(unittest.TestCase):
                     self.post(reversal)
                     self.assertEqual(self.file(ticket).status_code, 410)
                 self.assertEqual(self.receipt().status_code, 410)
+                self.assertEqual(self.client.post(SERVICE + "/buy/01", headers={"Origin": SHOP}).status_code, 409)
+        self.assertEqual(self.api.call_count, 4)
 
     def test_only_known_products_and_safe_provider_redirects(self):
         self.assertEqual(self.client.post(SERVICE + "/buy/01").status_code, 403)
@@ -302,22 +307,188 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.api.call_count, 1)
         self.assertEqual(len(self.tickets()), 9)
 
+    def expiry(self, order=None):
+        return {"eventType": "checkout.expired", "eventId": self.session, "id": self.session,
+                "data": {"sessionId": self.session, "status": "expired", "orderId": order}}
+
+    def restart(self, sku="01", client=None):
+        return (client or self.client).post(SERVICE + "/buy/" + sku, headers={"Origin": SERVICE},
+                                            data={"restart": self.ref})
+
     def test_expired_checkout_requires_explicit_decision(self):
         self.start()
-        def restart():
-            return self.client.post(SERVICE + "/buy/01", headers={"Origin": SERVICE},
-                                    data={"restart": self.ref})
-        self.assertEqual(restart().status_code, 409)
+        self.assertEqual(self.restart().status_code, 409)
         with patch("time.time", return_value=time.time() + SESSION_LIFETIME + 5):
             self.assertNotIn("Return to Waffo", self.receipt().text)
+            self.assertNotIn("Start a new checkout", self.receipt().text)
+            self.assertIn("still unconfirmed", self.receipt().text)
+            self.assertEqual(self.restart().status_code, 409)
+            self.assertEqual(inspect_copy(self.database, int(time.time()))[2][0].key, "window")
+            self.assertEqual(self.post(self.expiry(), tamper=True), 401)
+            self.assertEqual(self.post(self.expiry(), age=2800), 401)
+            self.assertEqual(self.post({**self.expiry(), "mode": "prod"}), 400)
+            self.assertEqual(self.post({**self.expiry(), "storeId": "STO_other"}), 400)
+            self.assertNotIn("Start a new checkout", self.receipt().text)
+            for _ in range(2):
+                self.assertEqual(self.post(self.expiry(), age=1900), 200)
+            create_app()
             self.assertIn("Start a new checkout", self.receipt().text)
+            self.assertEqual(inspect_copy(self.database, int(time.time()))[2][0].key, "session_expired")
+            self.assertEqual(self.file("pending").status_code, 403)
+            self.assertEqual(self.restart("02").status_code, 409)
+            self.assertEqual(self.restart(client=self.app.test_client()).status_code, 404)
             self.assertEqual(self.client.post(SERVICE + "/buy/01", headers={"Origin": SHOP}).location,
                              "/receipt/" + self.ref)
             self.assertEqual(self.api.call_count, 1)
-            self.assertEqual(restart().status_code, 303)
+            self.assertTrue(self.restart().location.endswith("/checkout/" + self.session))
             self.assertEqual(self.api.call_count, 2)
-            self.assertEqual(restart().location, "/receipt/" + self.body["orderMerchantExternalId"])
+            self.assertEqual(self.restart().status_code, 409)
+            self.assertNotIn("Start a new checkout", self.receipt().text)
             self.assertEqual(self.api.call_count, 2)
+
+    def test_ordered_or_ambiguous_expiry_cannot_restart(self):
+        for issue in ("order", "missing", "empty", "status", "id", "eventId", "sessionId", "extra"):
+            self.client = self.app.test_client()
+            self.start()
+            event = self.expiry()
+            if issue == "order":
+                event = self.expiry(self.paid["data"]["orderId"])
+            elif issue == "missing":
+                del event["data"]["orderId"]
+            elif issue == "empty":
+                event["data"]["orderId"] = ""
+            elif issue == "status":
+                event["data"]["status"] = "completed"
+            elif issue == "sessionId":
+                self.assertEqual(self.post(self.expiry()), 200)
+                event["data"]["sessionId"] = "cs_other"
+            elif issue == "extra":
+                event["data"]["productId"] = self.products["02"]
+            else:
+                event[issue] = "cs_other"
+            for _ in range(2):
+                self.assertEqual(self.post(event), 202)
+            self.assertEqual(self.post(self.expiry()), 200)
+            self.assertIn("Payment needs review", self.receipt().text)
+            self.assertNotIn("Start a new checkout", self.receipt().text)
+            self.assertNotIn("Return to Waffo", self.receipt().text)
+            self.assertEqual(self.restart().status_code, 409)
+        self.assertEqual(self.api.call_count, 8)
+
+    def test_expiry_cannot_displace_payment_or_refund(self):
+        for first in ("paid", "checkout", "expiry"):
+            self.client = self.app.test_client()
+            self.start()
+            expiry = self.expiry()
+            if first == "expiry":
+                self.assertEqual(self.post(expiry), 200)
+                self.assertIn("Start a new checkout", self.receipt().text)
+                self.assertNotIn("Return to Waffo", self.receipt().text)
+            events = (self.paid, self.checkout) if first == "paid" else (self.checkout, self.paid)
+            self.assertEqual(self.post(events[0]), 200)
+            self.assertEqual(self.post(expiry), 200)
+            self.assertNotIn("Start a new checkout", self.receipt().text)
+            self.assertEqual(self.restart().status_code, 409)
+            self.assertEqual(self.post(events[1]), 200)
+            ticket, = self.tickets()
+            self.assertEqual(self.post(expiry), 200)
+            with self.file(ticket) as response:
+                self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.post({"eventType": "refund.succeeded", "eventId": secrets.token_hex(8),
+                                        "data": {"orderId": self.paid["data"]["orderId"]}}), 200)
+            self.assertEqual(self.post(expiry), 200)
+            self.assertEqual(self.file(ticket).status_code, 410)
+            self.assertEqual(self.restart().status_code, 410)
+            self.assertEqual(self.client.post(SERVICE + "/buy/01", headers={"Origin": SHOP}).status_code, 409)
+        self.assertEqual(self.api.call_count, 3)
+
+    def test_concurrent_restart_consumes_one_expiration(self):
+        self.start()
+        expiry = self.expiry()
+        clients = [self.app.test_client() for _ in range(4)]
+        cookie = self.client.get_cookie("__Host-vpc-" + self.ref, domain="orders.example")
+        for client in clients:
+            client.set_cookie(cookie.key, cookie.value, domain="orders.example", secure=True)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(lambda c: self.post(expiry, client=c), clients)), [200] * 4)
+            results = list(pool.map(lambda c: self.restart(client=c), clients))
+        # A concurrent request can return the existing receipt (also HTTP 303)
+        # or a conflict. Only one response may redirect to a new checkout.
+        redirects = [r.location for r in results if r.status_code == 303]
+        self.assertTrue(all(r.status_code in (303, 409) for r in results))
+        external, = [url for url in redirects if url != "/receipt/" + self.ref]
+        self.assertTrue(external.endswith("/checkout/" + self.session))
+        self.assertEqual(self.post(expiry), 200)
+        self.assertEqual(self.restart().status_code, 409)
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_ambiguous_restart_needs_reconciliation(self):
+        self.start()
+        expiry = self.expiry()
+        self.assertEqual(self.post(expiry), 200)
+        self.api.side_effect = None
+        self.api.return_value = Mock(status_code=503)
+        self.assertEqual(self.restart().status_code, 503)
+        create_app()
+        self.assertEqual(self.post(expiry), 200)
+        self.assertIn("already requested", self.receipt().text)
+        self.assertNotIn("Start a new checkout", self.receipt().text)
+        self.assertEqual(self.restart().status_code, 409)
+        self.assertEqual(self.api.call_count, 2)
+        report = inspect_copy(self.database, int(time.time()))
+        self.assertEqual([e.key for e in report[2]], ["restart_pending"])
+
+    def test_payment_arrives_during_restart(self):
+        self.start()
+        self.post(self.expiry())
+
+        def late(*args, **kwargs):
+            self.assertEqual(self.post(self.paid, client=self.app.test_client()), 200)
+            return self.mock_api(*args, **kwargs)
+
+        self.api.side_effect = late
+        self.assertEqual(self.restart().status_code, 503)
+        self.assertEqual(self.restart().status_code, 409)
+        self.assertEqual(self.post(self.checkout), 200)
+        self.assertEqual(len(self.tickets()), 1)
+
+    def test_legacy_session_gets_no_inferred_expiry(self):
+        ticket = self.grant("02")[0]
+        ref = self.ref
+        self.start()
+        db = sqlite3.connect(self.database)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("DROP TABLE checkout_expiries")
+        before = db.execute("SELECT * FROM sales").fetchall()
+        now = int(time.time()) + SESSION_LIFETIME + 1
+        self.assertIn("window", [e.key for e in inspect_copy(self.database, now)[2]])
+        for _ in range(2):
+            create_app()
+        self.assertEqual(before, db.execute("SELECT * FROM sales").fetchall())
+        self.assertEqual(db.execute("SELECT count(*) FROM checkout_expiries").fetchone(), (0,))
+        with self.client.post(SERVICE + "/file/" + ref, headers={"Origin": SERVICE},
+                              data={"ticket": ticket}) as response:
+            self.assertEqual(response.data, b"%PDF-test-02")
+        with patch("time.time", return_value=now):
+            self.assertEqual(self.restart().status_code, 409)
+            self.assertNotIn("Start a new checkout", self.receipt().text)
+            self.assertEqual(self.post(self.expiry()), 200)
+            self.assertIn("Start a new checkout", self.receipt().text)
+
+    def test_late_payment_blocks_replacement_controls(self):
+        self.start()
+        self.post(self.expiry())
+        self.assertEqual(self.restart().status_code, 303)
+        replacement = self.body["successUrl"]
+        self.assertIn("Return to Waffo", self.client.get(replacement).text)
+        self.assertEqual(self.post(self.paid), 200)
+        page = self.client.get(replacement).text
+        self.assertIn("Payment needs review", page)
+        self.assertNotIn("Return to Waffo", page)
+        self.assertNotIn("Start a new checkout", page)
+        self.assertEqual(self.post(self.checkout), 200)
+        self.assertEqual(len(self.tickets()), 1)
 
     def test_delayed_confirmation_prevents_restart(self):
         self.start()

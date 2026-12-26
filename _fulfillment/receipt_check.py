@@ -21,6 +21,7 @@ REASONS = {
     "payment_status": "支付状态未核准", "checkout": "结账状态待核",
     "unmatched_reference": "收据未匹配", "order_match": "订单冲突",
     "payment_match": "付款关联冲突", "identifier": "缺识别字段",
+    "expiry_order": "过期通知带订单，需核查付款", "expiry_conflict": "过期通知字段不一致",
     "catalog_binding": "缺商品对应证据", "product_name": "商品名不符",
     "product_or_session": "商品或结账关联不符",
 }
@@ -169,6 +170,7 @@ def collect(db, now):
             key = ("order", order)
         pending[key or ("order", order)].append(r)
 
+    expiries = {r["ref"]: r for r in rows("checkout_expiries", "ref first_seen restart_ref")}
     states = archive_states(db, tables, worker, store, mode)
     entries = []
     for s in sales:
@@ -184,6 +186,16 @@ def collect(db, now):
         paid = s["order_id"] if worker else s["paid_order"]
         entry = classify(s, checked, paid, conflict, bool(linked & blocked), issues,
                          proof[ref], signals[ref], complete, now)
+        expiry = expiries.get(ref)
+        if entry.key == "window" and expiry and expiry["restart_ref"] and expiry["restart_ref"] not in refs:
+            entry = replace(entry, key="restart_pending", title="重开结果待核", priority=0,
+                            evidence="副本中已申请重开，未见对应的新收据。",
+                            action="查最新副本和商户会话状态，勿重置或重复提交。")
+        elif entry.key == "window" and expiry and valid_time(expiry["first_seen"]):
+            entry = replace(entry, key="session_expired", title="已验签过期，未关联订单", priority=2,
+                            evidence="收到无订单过期通知于 " + stamp(expiry["first_seen"]) + "。",
+                            action=("已申请重开，核对后续收据，勿重复操作。" if expiry["restart_ref"] else
+                                    "请核对最新状态。若有扣款迹象，先查原单，勿要求重付。"))
         if isinstance(s["sku"], str) and s["sku"].startswith("arc-"):
             entry = availability(entry, states.get(ref))
         entries.append(entry)
@@ -266,9 +278,9 @@ def classify(s, checked, paid, conflict, blocked, issues, proof, signals, comple
             return Entry(code, "partial", "两条通知尚未核齐", evidence + "。创建于 " + stamp(created),
                          "现在核对缺失的通知或未完成的写入。不要求买家再付。")
         expired = now >= created + 1800
-        return Entry(code, "window", "结账窗口已过期" if expired else "仅创建结账窗口",
-                     "无付款确认，不能推断流失。创建于 " + stamp(created),
-                     "若买家反映已扣款，立即查原单。窗口重开不算新成交。", 2)
+        return Entry(code, "window", "本地计时结束，状态待核" if expired else "仅创建结账窗口",
+                     "副本中未见付款确认，不能推断取消或流失。创建于 " + stamp(created),
+                     "核对原会话与付款通知，勿凭时间要求重付。窗口重开不算新成交。", 0 if expired else 2)
 
     first = min((t for pack, t in signals.items()
                  if isinstance(pack, str) and valid_time(t)

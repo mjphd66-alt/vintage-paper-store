@@ -139,7 +139,7 @@ function issueFor(row, data, event, order, checkout) {
 async function receive(request, env) {
   const envelope = await signedEvent(request, env)
   const { eventType: kind, data } = envelope
-  if (!["checkout.completed", "order.completed", "refund.succeeded", "chargeback.filed"].includes(kind)) return reply(200)
+  if (!["checkout.expired", "checkout.completed", "order.completed", "refund.succeeded", "chargeback.filed"].includes(kind)) return reply(200)
   requireThat(data && typeof data === "object" && !Array.isArray(data))
   const store = env.WAFFO_STORE_ID
   const order = optionalId(data.orderId), event = optionalId(envelope.eventId)
@@ -150,16 +150,36 @@ async function receive(request, env) {
     return reply(200)
   }
   const checkout = kind === "checkout.completed"
-  const selector = checkout ? "session" : "ref"
-  const value = checkout ? optionalId(data.sessionId) || event : optionalId(data.orderMerchantExternalId)
+  const expiry = kind === "checkout.expired"
+  if (expiry && (!event || envelope.id !== event || data.sessionId !== event)) {
+    // Quarantine conflicting repeats without linking different orders.
+    await env.DB.prepare(`INSERT OR IGNORE INTO payment_reviews
+      (store,mode,ref,order_id,kind,event,reason,first_seen)
+      SELECT store,mode,ref,'',?,session,'expiry_conflict',? FROM receipts
+      WHERE store=? AND mode=? AND session IN (?,?,?) AND granted IS NULL`)
+      .bind(kind, now(), store, MODE, optionalId(envelope.id), event, optionalId(data.sessionId)).run()
+    return reply(202)
+  }
+  const selector = checkout || expiry ? "session" : "ref"
+  const value = checkout || expiry ? optionalId(data.sessionId) || event : optionalId(data.orderMerchantExternalId)
   const row = await env.DB.prepare("SELECT * FROM receipts WHERE store=? AND mode=? AND " + selector + "=?")
     .bind(store, MODE, value).first()
-  async function review(reason) {
+  async function review(reason, linkedOrder = order) {
     requireThat(row || order)
     await env.DB.prepare("INSERT OR IGNORE INTO payment_reviews " +
       "(store,mode,ref,order_id,kind,event,reason,first_seen) VALUES(?,?,?,?,?,?,?,?)")
-      .bind(store, MODE, row?.ref || "", order, kind, event, reason, now()).run()
+      .bind(store, MODE, row?.ref || "", linkedOrder, kind, event, reason, now()).run()
     return reply(202)
+  }
+  if (expiry) {
+    requireThat(row)
+    if (row.granted != null) return reply(200)
+    if (data.status !== "expired"
+        || !own(data, "orderId") || Object.keys(data).length !== 3) return review("expiry_conflict", "")
+    if (data.orderId !== null) return review(order ? "expiry_order" : "expiry_conflict")
+    await env.DB.prepare("INSERT OR IGNORE INTO checkout_expiries(ref,first_seen) VALUES(?,?)")
+      .bind(row.ref, now()).run()
+    return reply(200)
   }
   if (!row) return review("unmatched_reference")
   if (row.granted && row.order_id === order && !checkout && row.payment === event) return reply(200)
@@ -317,18 +337,23 @@ async function tickets(env, row) {
   }
   return forms.join("")
 }
-const recentQuery = `SELECT r.*, proof.tax_cents, proof.charged_cents,
+const recentQuery = `SELECT r.*, proof.tax_cents, proof.charged_cents, x.first_seen AS expired_at, x.restart_ref,
+  EXISTS(SELECT 1 FROM reversals h WHERE h.store=r.store AND h.mode=r.mode AND h.order_id=r.order_id) AS blocked,
   (r.granted IS NULL AND ((r.payment IS NOT NULL AND proof.ref IS NULL)
     OR (r.payment IS NULL AND EXISTS(SELECT 1 FROM settlement_evidence e WHERE e.ref=r.ref))
+    OR EXISTS(SELECT 1 FROM checkout_expiries parent JOIN receipts prior ON prior.ref=parent.ref
+      WHERE parent.restart_ref=r.ref AND (prior.order_id IS NOT NULL
+        OR EXISTS(SELECT 1 FROM settlement_evidence e WHERE e.ref=prior.ref)
+        OR EXISTS(SELECT 1 FROM payment_reviews v WHERE v.ref=prior.ref)))
     OR EXISTS(SELECT 1 FROM payment_reviews v WHERE v.store=r.store AND v.mode=r.mode
       AND (v.ref=r.ref OR v.order_id=r.order_id)))) AS review
-  FROM receipts r LEFT JOIN settlement_evidence proof
+  FROM receipts r LEFT JOIN checkout_expiries x ON x.ref=r.ref
+  LEFT JOIN settlement_evidence proof
     ON proof.ref=r.ref AND proof.payment=r.payment AND proof.order_id=r.order_id
   WHERE store=? AND mode=? AND owner=?
-  AND NOT EXISTS (SELECT 1 FROM reversals h WHERE h.store=r.store AND h.mode=r.mode AND h.order_id=r.order_id)
   AND coalesce(granted, created+${ttl})+${access}>?`
 function browserQuery(env, owner, suffix, ...args) {
-  return env.DB.prepare(recentQuery + suffix).bind(env.WAFFO_STORE_ID, MODE, owner, now(), ...args)
+  return env.DB.prepare(recentQuery + " AND NOT blocked" + suffix).bind(env.WAFFO_STORE_ID, MODE, owner, now(), ...args)
 }
 async function download(request, env, row, ctx) {
   requireThat(row.granted && row.checked && row.payment, 403)
@@ -398,22 +423,33 @@ async function receipt(env, row) {
   const reference = "<strong>" + escape(row.ref.slice(0, 12)) + "</strong>"
   if (row.review || (release && release.state !== "listed")) {
     return page(env, 202, "Payment needs review", label(row) +
-      "<p>We received a checkout update but could not verify all details. Do not pay again.</p>" +
+      "<p>An order may already exist. We could not verify all details. Do not pay again.</p>" +
       "<p>Contact the shop with reference " + reference +
       ". Keep your payment receipt. Never send card details.</p>" +
       '<a href="/receipt/' + row.ref + '">Check again</a>')
   }
   let controls = ""
-  if (!row.order_id && row.created + ttl > now() && row.resume_url) {
-    controls = `<p>Left before submitting payment? <a href="${escape(row.resume_url)}">Reopen the same checkout</a></p>`
-  } else if (!row.order_id && row.created + ttl <= now()) {
-    controls = `<form method="post" action="/buy/${row.sku}">
+  if (canRestart(row)) {
+    controls = `<p>Waffo reported that this checkout expired without an order. Only start again if you
+      did not submit payment and see no pending charge.</p>
+      <form method="post" action="/buy/${row.sku}">
       <input type="hidden" name="restart" value="${row.ref}">
       <button>I haven’t paid · Start a new checkout</button></form>`
+  } else if (row.restart_ref) {
+    controls = "<p>A restart was already requested. Check My downloads for the latest receipt. If missing, contact the shop.</p>"
+  } else if (row.created + ttl <= now()) {
+    controls = "<p>The local checkout window has ended. Payment status is still unconfirmed. Do not pay again.</p>"
+  } else if (!row.order_id && row.expired_at == null && row.resume_url) {
+    controls = `<p>Left before submitting payment? Only continue if you see no pending charge. <a href="${escape(row.resume_url)}">Reopen the same checkout</a></p>`
   }
   return page(env, 202, "Checking your payment", `${label(row)}
     <p>If you submitted payment, do not pay again. Return to My downloads in this browser. If still waiting, contact the shop with reference ${reference}.</p>
     <a href="/receipt/${row.ref}">Check again</a>${controls}`)
+}
+
+function canRestart(row) {
+  return row.expired_at != null && !row.restart_ref && !row.blocked && !row.review
+    && !row.order_id && !row.payment && !row.checked && !row.granted
 }
 
 async function buy(request, env, sku, token, owner) {
@@ -426,13 +462,15 @@ async function buy(request, env, sku, token, owner) {
     .bind(env.WAFFO_STORE_ID, MODE, sku).first() : OFFERS[sku]
   requireThat(offer, 404)
   if (archive) requireThat(!Object.values(OFFERS).some(pdf => pdf.product === offer.product), 503)
-  const prior = await browserQuery(env, owner,
-    ` AND (sku=? OR (?=0 AND sku='bundle' AND granted IS NOT NULL))
-      ORDER BY granted IS NOT NULL DESC, review DESC, r.order_id IS NOT NULL DESC, created DESC, r.rowid DESC LIMIT 1`, sku, Number(archive)).first()
-  if (prior && (!restart || restart !== prior.ref || prior.review || prior.order_id || prior.created + ttl > now())) {
+  const prior = await env.DB.prepare(recentQuery + ` AND (sku=? OR (?=0 AND sku='bundle' AND granted IS NOT NULL AND NOT blocked))
+    ORDER BY granted IS NOT NULL DESC, review DESC, r.order_id IS NOT NULL DESC, created DESC, r.rowid DESC LIMIT 1`)
+    .bind(env.WAFFO_STORE_ID, MODE, owner, now(), sku, Number(archive)).first()
+  requireThat(!prior?.blocked, 409)
+  if (prior && (!restart || restart !== prior.ref || !canRestart(prior))) {
     return reply(303, null, { Location: "/receipt/" + prior.ref })
   }
-  requireThat(!restart || prior?.ref === restart, 409)
+  requireThat(!restart || (prior?.ref === restart && prior.product === offer.product
+    && prior.title === offer.title && prior.usd === offer.usd), 409)
   if (restart && archive) requireThat((await archiveFor(env, prior)).revision === offer.revision, 409)
   // No checkout if the release is missing or the service is not provisioned.
   await ticketKey(env)
@@ -441,7 +479,19 @@ async function buy(request, env, sku, token, owner) {
   else for (const fingerprint of Object.values(offer.documents)) await document(env, fingerprint, false)
   const ref = random()
   const created = now()
+  if (restart) {
+    // Atomically consume the signed expiry. Never retry an ambiguous provider call.
+    const claim = await env.DB.prepare(`UPDATE checkout_expiries SET restart_ref=? WHERE ref=? AND restart_ref IS NULL
+      AND EXISTS(SELECT 1 FROM (${recentQuery} AND r.ref=?)
+        WHERE NOT blocked AND NOT review AND order_id IS NULL AND payment IS NULL AND granted IS NULL AND checked=0)
+      RETURNING ref`).bind(ref, restart, env.WAFFO_STORE_ID, MODE, owner, created, restart).first()
+    requireThat(claim, 409)
+  }
   const [session, url] = await createSession(env, offer, ref)
+  if (restart) {
+    const latest = await browserQuery(env, owner, " AND r.ref=?", restart).first()
+    requireThat(latest?.restart_ref === ref && !latest.review && !latest.order_id, 409)
+  }
   const insert = env.DB.prepare(`INSERT INTO receipts
     (ref,store,mode,owner,sku,product,title,usd,documents,created,session,resume_url)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)

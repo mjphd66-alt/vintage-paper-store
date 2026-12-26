@@ -150,21 +150,22 @@ def create_app():
         binding = [row["sku"], release["revision"], release["sha256"], release["byte_count"], release["filename"]]
         return [row["ref"], row["payment"], "zip", hashlib.sha256(json.dumps(binding).encode()).hexdigest()]
 
-    def current(row):
+    def current(row, include_blocked=False):
         deadline = (row["granted"] or row["created"]) + ACCESS_SECONDS
         if not row["granted"]:
             deadline += SESSION_LIFETIME
-        return not row["blocked"] and time.time() < deadline
+        return (include_blocked or not row["blocked"]) and time.time() < deadline
 
     def browser_matches(row):
         cookie = request.cookies.get("__Host-vpc-" + row["ref"], "")
         return secrets.compare_digest(row["browser"], hashlib.sha256(cookie.encode()).hexdigest())
 
-    def purchases():
+    def purchases(include_blocked=False):
         # No customer lookup. Only consider receipts that this browser can prove it owns.
         refs = [key.removeprefix("__Host-vpc-") for key in request.cookies
                 if re.fullmatch(r"__Host-vpc-[a-zA-Z0-9_-]{32}", key)]
-        return [row for row in ledger.recent(refs[:100]) if current(row) and browser_matches(row)]
+        return [row for row in ledger.recent(refs[:100])
+                if current(row, include_blocked) and browser_matches(row)]
 
     @app.get("/purchases")
     def library():
@@ -172,8 +173,12 @@ def create_app():
 
     def previous_checkout(sku, retry):
         pending = None
-        for row in purchases():
+        for row in purchases(include_blocked=True):
             if row["sku"] != sku and not (sku in OFFERS and row["granted"] and row["sku"] == "bundle"):
+                continue
+            if row["blocked"]:
+                if row["sku"] == sku:
+                    abort(409)
                 continue
             if row["granted"] or row["paid_order"] or row["checkout_order"] or row["review"]:
                 return row
@@ -184,11 +189,13 @@ def create_app():
         return pending
 
     def can_restart(row):
-        return (not row["review"] and not row["paid_order"] and not row["checkout_order"]
-                and time.time() >= row["created"] + SESSION_LIFETIME)
+        return (row["expired_at"] is not None and not row["restart_ref"] and not row["review"]
+                and not row["paid_order"] and not row["checkout_order"] and not row["payment"]
+                and not row["granted"] and not row["blocked"])
 
     def resume_url(row):
-        if row["review"] or row["paid_order"] or row["checkout_order"] or can_restart(row):
+        if (row["review"] or row["paid_order"] or row["checkout_order"] or row["payment"]
+                or row["expired_at"] is not None or time.time() >= row["created"] + SESSION_LIFETIME):
             return None
         token = request.cookies.get("__Host-continue-" + row["ref"], "")
         try:
@@ -212,7 +219,8 @@ def create_app():
             abort(404)
         if retry:
             prior = owned(retry)
-            if (prior["sku"] != sku or not can_restart(prior)
+            if (prior["sku"] != sku or not can_restart(prior) or prior["product"] != offer.product
+                    or prior["title"] != offer.title or prior["usd"] != str(offer.price)
                     or (archive and ledger.pinned(prior) != archive)):
                 abort(409)
         previous = previous_checkout(sku, retry)
@@ -222,10 +230,12 @@ def create_app():
             archive_bytes(archive)
         ref, browser = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
         try:
+            if retry and not ledger.claim_restart(prior, ref):
+                abort(409)
             session, url = provider.start(offer.product, ref, f"{public}/receipt/{ref}",
                                           revision=archive["revision"] if archive else None)
             ledger.register(ref, session, hashlib.sha256(browser.encode()).hexdigest(),
-                            sku, offer, int(time.time()), archive)
+                            sku, offer, int(time.time()), archive, retry)
         except (ProviderError, sqlite3.Error):
             abort(503)
         response = redirect(url, code=303)
@@ -285,7 +295,8 @@ def create_app():
         if not row["granted"]:
             review = row["review"] or (archive and release["state"] != "listed")
             return render_template("receipt.html", status="review" if review else "pending", sale=row,
-                                   resume=None if review else resume_url(row), restart=not review and can_restart(row)), 202
+                                   resume=None if review else resume_url(row), restart=not review and can_restart(row),
+                                   timed_out=time.time() >= row["created"] + SESSION_LIFETIME), 202
         links = [(OFFERS[n].title.removesuffix(" · Printable Pack"),
                   tickets.dumps([ref, row["payment"], n])) for n in OFFERS[row["sku"]].files]
         return render_template("receipt.html", status="ready", links=links, ref=ref, sale=row)

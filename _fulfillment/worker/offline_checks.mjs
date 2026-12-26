@@ -66,7 +66,7 @@ globalThis.fetch = async (url, params) => {
   assert(await crypto.subtle.verify(type, merchant.publicKey, Buffer.from(headers["X-Signature"], "base64"), input.encode(text)))
   const record = JSON.parse(body)
   lastMetadata = record.metadata
-  onSession?.()
+  await onSession?.()
   assert.equal(record.successUrl, origin + "/receipt/" + record.orderMerchantExternalId)
   assert.equal(record.metadata.catalogProduct, record.productId)
   assert.equal(record.currency, "USD")
@@ -111,6 +111,12 @@ async function start(sku = "05", expected = "PROD_sample" + sku, buyer = "") {
   const file = (ticket, who = cookie, settings) => request("/file/" + row.ref, who, new URLSearchParams({ ticket }), settings)
   return { row, cookie, checkout, paid, reversal, receipt, file }
 }
+function expiry(item, orderId = null) {
+  return { ...item.checkout, eventType: "checkout.expired",
+    data: { sessionId: item.row.session, status: "expired", orderId } }
+}
+const restart = item => buy(item.row.sku, item.cookie, "restart=" + item.row.ref)
+
 async function send(event, { age = 0, tamper = false, config = env } = {}) {
   const body = typeof event === "string" ? event : JSON.stringify(event)
   const stamp = clock - age * 1000
@@ -213,11 +219,89 @@ assert.equal((await delayed.receipt()).status, 202)
 const stale = await start("03")
 clock += 1801000
 assert.doesNotMatch(await (await delayed.receipt()).text(), /Start a new checkout/)
-assert.match(await (await stale.receipt()).text(), /Start a new checkout/)
+const initial = attempts
+assert.match(await (await stale.receipt()).text(), /still unconfirmed/)
+assert.doesNotMatch(await (await stale.receipt()).text(), /Start a new checkout|Reopen the same checkout/)
 assert.equal((await buy("03", stale.cookie)).headers.get("Location"), "/receipt/" + stale.row.ref)
-assert.equal((await buy("03", stale.cookie, "restart=" + stale.row.ref)).status, 303)
+assert.equal((await restart(stale)).headers.get("Location"), "/receipt/" + stale.row.ref)
+assert.equal(await send(expiry(stale), { tamper: true }), 401)
+assert.equal(await send(expiry(stale), { age: 2800 }), 401)
+assert.equal(await send({ ...expiry(stale), mode: "prod" }), 400)
+assert.equal(await send({ ...expiry(stale), storeId: "STO_elsewhere" }), 400)
+assert.doesNotMatch(await (await stale.receipt()).text(), /Start a new checkout/)
+await Promise.all([1, 2, 3].map(async () => assert.equal(await send(expiry(stale), { age: 1900 }), 200)))
+assert.match(await (await stale.receipt()).text(), /Start a new checkout/)
+assert.equal((await stale.file("pending")).status, 403)
+assert.equal((await buy("01", stale.cookie, "restart=" + stale.row.ref)).status, 409)
+assert.equal((await buy("03", "", "restart=" + stale.row.ref)).status, 409)
+assert.equal(attempts, initial)
+const concurrent = await Promise.all([1, 2, 3].map(() => restart(stale)))
+assert.equal(concurrent.filter(r => r.headers.get("Location")?.startsWith("https:")).length, 1)
+assert.equal(await send(expiry(stale)), 200)
+assert.doesNotMatch(await (await stale.receipt()).text(), /Start a new checkout/)
+await restart(stale)
+assert.equal(attempts, initial + 1)
+const replacement = db.prepare("SELECT ref FROM receipts ORDER BY rowid DESC LIMIT 1").get()
+assert.equal(await send(stale.paid), 200)
+assert.match(await (await request("/receipt/" + replacement.ref, stale.cookie)).text(), /Payment needs review/)
+assert.equal(await send(expiry(delayed)), 200)
 assert.equal(await send(delayed.checkout), 200)
 assert.equal((await delayed.receipt()).status, 200)
+for (const change of ["order", "empty", "missing", "status", "eventId", "id", "sessionId", "extra"]) {
+  const item = await start()
+  const event = expiry(item)
+  if (change === "order") event.data.orderId = item.paid.data.orderId
+  else if (change === "empty") event.data.orderId = ""
+  else if (change === "missing") delete event.data.orderId
+  else if (change === "status") event.data.status = "completed"
+  else if (change === "sessionId") event.data.sessionId = "cs_other"
+  else if (change === "extra") event.data.productId = "PROD_other"
+  else event[change] = "cs_other"
+  const prev = attempts
+  assert.equal(await send(expiry(item)), 200)
+  assert.equal(await send(event), 202)
+  assert.equal(await send(event), 202)
+  assert.equal(await send(expiry(item)), 200)
+  const body = await (await item.receipt()).text()
+  assert.match(body, /Payment needs review/)
+  assert.doesNotMatch(body, /Start a new checkout|Reopen the same checkout/)
+  await restart(item)
+  assert.equal(attempts, prev)
+}
+const partial = await start()
+assert.equal(await send(partial.checkout), 200)
+assert.equal(await send(expiry(partial)), 200)
+assert.doesNotMatch(await (await partial.receipt()).text(), /Start a new checkout/)
+assert.equal(await send(partial.paid), 200)
+const [activeButton] = await tickets(partial)
+assert.equal(await send(expiry(partial)), 200)
+assert.equal((await partial.file(activeButton)).status, 200)
+assert.equal(await send(partial.reversal), 200)
+assert.equal(await send(expiry(partial)), 200)
+assert.equal((await partial.file(activeButton)).status, 404)
+assert.equal((await restart(partial)).status, 409)
+assert.equal((await buy(partial.row.sku, partial.cookie)).status, 409)
+
+const ambiguous = await start()
+assert.equal(await send(expiry(ambiguous)), 200)
+phase = "missing"
+assert.equal((await restart(ambiguous)).status, 503)
+phase = "test"
+const afterFailure = attempts
+assert.equal(await send(expiry(ambiguous)), 200)
+assert.match(await (await ambiguous.receipt()).text(), /already requested/)
+await restart(ambiguous)
+assert.equal(attempts, afterFailure)
+
+const racing = await start()
+assert.equal(await send(expiry(racing)), 200)
+assert.match(await (await racing.receipt()).text(), /Start a new checkout/)
+onSession = async () => assert.equal(await send(racing.paid), 200)
+assert.equal((await restart(racing)).status, 409)
+onSession = null
+assert.equal(await send(racing.checkout), 200)
+assert.equal((await tickets(racing)).length, 1)
+
 const bundle = await start("bundle")
 const events = await Promise.all([bundle.checkout, bundle.paid, bundle.checkout, bundle.paid].map(e => send(e)))
 assert.deepEqual(events, [200, 200, 200, 200])
@@ -327,6 +411,7 @@ const migration = readFileSync(new URL("../reviews.sql", import.meta.url), "utf8
 assert(fullSchema.endsWith(migration))
 const incomplete = await start()
 await send(incomplete.paid)
+const legacyWindow = await start("01")
 const saved = db
 db = new DatabaseSync(":memory:")
 const archives = readFileSync(new URL("../archives.sql", import.meta.url), "utf8")
@@ -336,11 +421,23 @@ const columns = Object.keys(previous)
 db.prepare("INSERT INTO receipts VALUES (" + columns.map(() => "?").join(",") + ")").run(...Object.values(previous))
 const oldPending = saved.prepare("SELECT * FROM receipts WHERE ref=?").get(incomplete.row.ref)
 db.prepare("INSERT INTO receipts VALUES (" + columns.map(() => "?").join(",") + ")").run(...Object.values(oldPending))
+const oldWindow = saved.prepare("SELECT * FROM receipts WHERE ref=?").get(legacyWindow.row.ref)
+db.prepare("INSERT INTO receipts VALUES (" + columns.map(() => "?").join(",") + ")").run(...Object.values(oldWindow))
 db.exec(migration)
 db.exec(migration)
 db.exec(archives)
 db.exec(archives)
+const expireMigration = readFileSync(new URL("../expiry.sql", import.meta.url), "utf8")
+db.exec(expireMigration)
+db.exec(expireMigration)
+assert.equal(db.prepare("SELECT count(*) AS n FROM checkout_expiries").get().n, 0)
 assert.equal(db.prepare("SELECT count(*) AS n FROM archive_pins").get().n, 0)
+clock += 1801000
+assert.match(await (await legacyWindow.receipt()).text(), /still unconfirmed/)
+assert.doesNotMatch(await (await legacyWindow.receipt()).text(), /Start a new checkout/)
+assert.equal(await send(expiry(legacyWindow)), 200)
+assert.match(await (await legacyWindow.receipt()).text(), /Start a new checkout/)
+clock -= 1801000
 assert(!(await (await existing.receipt()).text()).includes("Paid $"))
 assert.equal(await send(incomplete.checkout), 200)
 assert.match(await (await incomplete.receipt()).text(), /Payment needs review/)

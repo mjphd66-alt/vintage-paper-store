@@ -48,6 +48,7 @@ def build(destination, release, *, sandbox_products=None, bundle=False, archives
     (destination / "index.mjs").write_text(prelude + source, encoding="utf-8")
     schema = (SOURCE / "schema.sql").read_text(encoding="utf-8")
     schema += "\n--> statement-breakpoint\n" + (SOURCE.parent / "archives.sql").read_text(encoding="utf-8")
+    schema += "\n--> statement-breakpoint\n" + (SOURCE.parent / "expiry.sql").read_text(encoding="utf-8")
     reviews = (SOURCE.parent / "reviews.sql").read_text(encoding="utf-8")
     (destination / "schema.sql").write_text(schema + "\n--> statement-breakpoint\n" + reviews, encoding="utf-8")
 

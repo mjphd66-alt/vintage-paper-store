@@ -58,7 +58,7 @@ If a download button expires after ten minutes, refresh this page.</p>
 {% elif status == "review" %}
 <h1>Payment needs review</h1>
 <p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD before tax</small></p>
-<p>We received a checkout update but could not verify all details. Do not pay again.</p>
+<p>An order may already exist. We could not verify all details. Do not pay again.</p>
 <p>Contact the shop with reference <strong>{{ sale.ref[:12] }}</strong>.
 Keep your payment receipt. Never send card details.</p>
 <a href="{{ url_for('receipt', ref=sale.ref) }}">Check again</a>
@@ -70,14 +70,20 @@ to My downloads in this browser. If still waiting, contact the shop with referen
 <strong>{{ sale.ref[:12] }}</strong>.</p>
 <a href="{{ url_for('receipt', ref=sale.ref) }}">Check again</a>
 {% if resume %}
-<p>Left before submitting payment? Reopen the same checkout.</p>
+<p>Left before submitting payment? Only reopen the same checkout if you see no pending charge.</p>
 <a class="secondary" href="{{ resume }}">Return to Waffo</a>
 {% elif restart %}
-<p>The original checkout window has ended. If a charge may be pending, contact the shop first.</p>
+<p>Waffo reported that this checkout expired without an order. Only start again if you
+did not submit payment and see no pending charge.</p>
 <form method="post" action="{{ url_for('buy', sku=sale.sku) }}">
   <input type="hidden" name="restart" value="{{ sale.ref }}">
   <button type="submit" class="secondary">I haven’t paid · Start a new checkout</button>
 </form>
+{% elif sale.restart_ref %}
+<p>A restart was already requested. Check My downloads for the latest receipt. If missing, contact the shop.</p>
+{% elif timed_out %}
+<p>The local checkout window has ended. Payment status is still unconfirmed.
+Do not pay again. Check My downloads or contact the shop with the reference above.</p>
 {% endif %}
 {% else %}
 <h1>We can’t open this page</h1>
