@@ -15,13 +15,34 @@ button, a { display: block; width: 100%; color: white; background: #233f35;
   border: none; border-radius: 3px; cursor: pointer; text-decoration: none; text-align: center; }
 button:hover, a:hover { background: #91452d; }
 small { color: #655e4f; }
+.item { border-bottom: 1px solid #d7cdb8; padding-block: .8rem; }
+.item strong { display: block; color: #233f35; }
+.secondary { background: transparent; border: 1px solid #233f35; color: #233f35; }
+.secondary:hover { color: white; }
+footer { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: 1.6rem; }
+footer a { flex: 1 1 9rem; margin: 0; font-size: .88rem; }
 </style>
 </head>
 <body>
 <main>
 <header>❦ Vintage Paper Co.</header>
-{% if status == "ready" %}
+{% if status == "library" %}
+<h1>My downloads</h1>
+{% if purchases %}
+<p>Recent checkouts in this browser. Open a receipt to save your files or check a payment.</p>
+{% for item in purchases %}
+<section class="item">
+  <strong>{{ item.title }}</strong>
+  <small>${{ item.usd }} USD · {{ "Ready to download" if item.granted else "Payment unconfirmed" }}</small>
+  <a href="{{ url_for('receipt', ref=item.ref) }}">{{ "Open receipt" if item.granted else "Check status" }}</a>
+</section>
+{% endfor %}
+{% else %}
+<p>No recent checkouts found in this browser. Try the device and browser you used to pay.</p>
+{% endif %}
+{% elif status == "ready" %}
 <h1>Your printables are ready</h1>
+<p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD</small></p>
 <p>Save each PDF on this device. Your receipt works in this browser for 24 hours.
 If a download button expires after ten minutes, refresh this page.</p>
 {% for title, ticket in links %}
@@ -33,16 +54,31 @@ If a download button expires after ten minutes, refresh this page.</p>
 <small>Print from page 3 onward at actual size on US Letter paper. Personal use only.</small>
 {% elif status == "pending" %}
 <h1>Checking your payment</h1>
-<p>Payment confirmation can take a few moments. Wait a minute and check again in this browser.</p>
-<a href="">Check again</a>
+<p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD · Payment unconfirmed</small></p>
+<p>If you submitted payment, wait a minute and check again. Keep this browser open.</p>
+<a href="{{ url_for('receipt', ref=sale.ref) }}">Check again</a>
+{% if resume %}
+<p>Left before submitting payment? Reopen the same checkout.</p>
+<a class="secondary" href="{{ resume }}">Return to Waffo</a>
+{% elif restart %}
+<p>The original checkout window has ended. If a charge may be pending, contact the shop first.</p>
+<form method="post" action="{{ url_for('buy', sku=sale.sku) }}">
+  <input type="hidden" name="restart" value="{{ sale.ref }}">
+  <button type="submit" class="secondary">I haven’t paid · Start a new checkout</button>
+</form>
+{% endif %}
 {% else %}
 <h1>We can’t open this page</h1>
 <p>Return to your receipt in the browser you used for checkout and refresh the page.</p>
 {% endif %}
 {% if status != "ready" %}
 <p>If you’ve already paid, please don’t pay again. Keep your order reference handy.</p>
-<a href="{{ help_url }}">Contact the shop</a>
 {% endif %}
+<footer>
+{% if status != "library" %}<a class="secondary" href="{{ url_for('library') }}">My downloads</a>{% endif %}
+<a class="secondary" href="{{ shop_url }}">Back to shop</a>
+<a class="secondary" href="{{ help_url }}">Contact the shop</a>
+</footer>
 </main>
 </body>
 </html>

@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from .app import ACCESS_SECONDS, OFFERS, TICKET_SECONDS, create_app
 from .build_static import build
-from .pancake import SESSION_PATH
+from .pancake import SESSION_LIFETIME, SESSION_PATH
 
 SHOP = "https://shop.example"
 SERVICE = "https://orders.example"
@@ -218,7 +218,7 @@ class Flow(unittest.TestCase):
         self.post(bad_reference)
         self.post(self.checkout)
         self.assertEqual(self.receipt().status_code, 202)
-        self.start()
+        self.start("02")
         self.post(self.paid)
         wrong_session = {**self.checkout, "eventId": "cs_other",
                          "data": {**self.checkout["data"], "sessionId": "cs_other"}}
@@ -262,6 +262,87 @@ class Flow(unittest.TestCase):
         self.api.return_value = Mock(status_code=200, **{"json.return_value": {"data": {
             "sessionId": "cs_fake", "checkoutUrl": "https://other.example/checkout/cs_fake"}}})
         self.assertEqual(self.client.post(SERVICE + "/buy/01", headers={"Origin": SHOP}).status_code, 503)
+
+    def test_interrupted_checkout_reuses_only_same_browser(self):
+        self.start("05")
+        library = self.client.get(SERVICE + "/purchases")
+        self.assertIn("Payment unconfirmed", library.text)
+        self.assertIn("no-store", library.headers["Cache-Control"])
+        self.assertIn("Return to Waffo", self.receipt().text)
+        self.assertIn(self.session, self.receipt().text)
+        self.assertIn("No recent checkouts", self.app.test_client().get(SERVICE + "/purchases").text)
+        again = self.client.post(SERVICE + "/buy/05", headers={"Origin": SHOP})
+        self.assertEqual(again.status_code, 303)
+        self.assertEqual(again.location, "/receipt/" + self.ref)
+        self.assertEqual(self.api.call_count, 1)
+        self.post(self.checkout)
+        self.assertNotIn("Return to Waffo", self.receipt().text)
+        self.assertNotIn("Start a new checkout", self.receipt().text)
+        self.assertNotIn("Ready to download", self.client.get(SERVICE + "/purchases").text)
+        self.post(self.paid)
+        self.assertIn("Ready to download", self.client.get(SERVICE + "/purchases").text)
+        self.assertIn("Your printables are ready", self.receipt().text)
+
+    def test_recent_bundle_covers_single_packs(self):
+        self.grant("bundle")
+        for sku in OFFERS:
+            response = self.client.post(SERVICE + "/buy/" + sku, headers={"Origin": SHOP})
+            self.assertEqual(response.location, "/receipt/" + self.ref)
+        self.assertEqual(self.api.call_count, 1)
+        self.assertEqual(len(self.tickets()), 9)
+
+    def test_expired_checkout_requires_explicit_decision(self):
+        self.start()
+        def restart():
+            return self.client.post(SERVICE + "/buy/01", headers={"Origin": SERVICE},
+                                    data={"restart": self.ref})
+        self.assertEqual(restart().status_code, 409)
+        with patch("time.time", return_value=time.time() + SESSION_LIFETIME + 5):
+            self.assertNotIn("Return to Waffo", self.receipt().text)
+            self.assertIn("Start a new checkout", self.receipt().text)
+            self.assertEqual(self.client.post(SERVICE + "/buy/01", headers={"Origin": SHOP}).location,
+                             "/receipt/" + self.ref)
+            self.assertEqual(self.api.call_count, 1)
+            self.assertEqual(restart().status_code, 303)
+            self.assertEqual(self.api.call_count, 2)
+            self.assertEqual(restart().location, "/receipt/" + self.body["orderMerchantExternalId"])
+            self.assertEqual(self.api.call_count, 2)
+
+    def test_delayed_confirmation_prevents_restart(self):
+        self.start()
+        self.post(self.paid)
+        with patch("time.time", return_value=time.time() + SESSION_LIFETIME + 10):
+            self.assertNotIn("Start a new checkout", self.receipt().text)
+            self.assertNotIn("Return to Waffo", self.receipt().text)
+            response = self.client.post(SERVICE + "/buy/01", headers={"Origin": SERVICE},
+                                        data={"restart": self.ref})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(self.api.call_count, 1)
+
+    def test_recovery_excludes_expired_and_reversed_receipts(self):
+        self.grant()
+        with patch("time.time", return_value=time.time() + ACCESS_SECONDS + 5):
+            self.assertIn("No recent checkouts", self.client.get(SERVICE + "/purchases").text)
+        self.post({"eventType": "refund.succeeded", "eventId": "REF_fixture",
+                   "data": {"orderId": self.paid["data"]["orderId"]}})
+        self.assertIn("No recent checkouts", self.client.get(SERVICE + "/purchases").text)
+        self.assertEqual(self.receipt().status_code, 410)
+
+    def test_independent_store_links(self):
+        output = self.root / "shop"
+        build(output, SERVICE, SHOP)
+        for path in [output / "index.html", output / "download-00.html", *output.glob("p/*.html")]:
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(f'canonical" href="{SHOP}/', text)
+            self.assertIn(f'href="{SERVICE}/purchases"', text)
+            self.assertIn("24 hours", text)
+            self.assertNotIn("github.io", text)
+        self.assertEqual((output / "sitemap.xml").read_text().count("<loc>" + SHOP + "/"), 13)
+        self.assertIn(SHOP + "/sitemap.xml", (output / "robots.txt").read_text())
+        terms = (output / "terms.html").read_text(encoding="utf-8")
+        self.assertIn("nine separate PDFs", terms)
+        self.assertIn('id="contact"', terms)
+        self.assertIn("restore recent receipts", (output / "privacy.html").read_text(encoding="utf-8"))
 
     def test_allowlisted_site_build(self):
         output = self.root / "site"

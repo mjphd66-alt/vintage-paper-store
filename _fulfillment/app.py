@@ -11,11 +11,11 @@ import sqlite3
 import time
 from urllib.parse import urlsplit
 
-from flask import Flask, abort, redirect, render_template, request, send_file
+from flask import Flask, abort, redirect, render_template, request, send_file, url_for
 from itsdangerous import BadData, URLSafeTimedSerializer
 from werkzeug.exceptions import HTTPException
 
-from gen_site import BUNDLE_ID, BUNDLE_PRICE, PACKS, SITE
+from gen_site import BUNDLE_ID, BUNDLE_PRICE, PACKS
 from .ledger import Ledger
 from .pancake import Pancake, ProviderError, SESSION_LIFETIME
 
@@ -80,6 +80,7 @@ def create_app():
     if len(secret) < 32:
         raise ValueError("Use at least 32 random bytes")
     tickets = URLSafeTimedSerializer(secret, salt=f"printables-{store}-{mode}")
+    resume_links = URLSafeTimedSerializer(secret, salt=f"resume-{store}-{mode}")
     files = private_path("DELIVERY_FILES") / mode
     state = private_path("DELIVERY_STATE")
     if not files.is_dir() or files.is_symlink() or files.resolve().is_relative_to(ROOT):
@@ -100,7 +101,7 @@ def create_app():
 
     @app.context_processor
     def support():
-        return {"help_url": SITE + "terms.html#contact"}
+        return {"help_url": shop + "/terms.html#contact", "shop_url": shop + "/"}
 
     @app.after_request
     def private(response):
@@ -108,7 +109,8 @@ def create_app():
             "Cache-Control": "private, no-store", "Referrer-Policy": "strict-origin",
             "X-Robots-Tag": "noindex, nofollow, noarchive", "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
-                                       "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+                                       "form-action 'self' https://pancake.waffo.ai https://checkout.waffo.ai; "
+                                       "frame-ancestors 'none'; base-uri 'none'",
         })
         return response
 
@@ -116,13 +118,68 @@ def create_app():
     def message(error):
         return render_template("receipt.html", status="error"), error.code
 
+    def current(row):
+        deadline = (row["granted"] or row["created"]) + ACCESS_SECONDS
+        if not row["granted"]:
+            deadline += SESSION_LIFETIME
+        return not row["blocked"] and time.time() < deadline
+
+    def browser_matches(row):
+        cookie = request.cookies.get("__Host-vpc-" + row["ref"], "")
+        return secrets.compare_digest(row["browser"], hashlib.sha256(cookie.encode()).hexdigest())
+
+    def purchases():
+        # No customer lookup. Only consider receipts that this browser can prove it owns.
+        refs = [key.removeprefix("__Host-vpc-") for key in request.cookies
+                if re.fullmatch(r"__Host-vpc-[a-zA-Z0-9_-]{32}", key)]
+        return [row for row in ledger.recent(refs[:100]) if current(row) and browser_matches(row)]
+
+    @app.get("/purchases")
+    def library():
+        return render_template("receipt.html", status="library", purchases=purchases())
+
+    def previous_checkout(sku, retry):
+        pending = None
+        for row in purchases():
+            if row["sku"] != sku and not (row["granted"] and row["sku"] == "bundle"):
+                continue
+            if row["granted"] or row["paid_order"] or row["checkout_order"]:
+                return row
+            if pending is None:
+                pending = row
+        if pending and retry == pending["ref"] and can_restart(pending):
+            return None
+        return pending
+
+    def can_restart(row):
+        return (not row["paid_order"] and not row["checkout_order"]
+                and time.time() >= row["created"] + SESSION_LIFETIME)
+
+    def resume_url(row):
+        if row["paid_order"] or row["checkout_order"] or can_restart(row):
+            return None
+        token = request.cookies.get("__Host-continue-" + row["ref"], "")
+        try:
+            ref, url = resume_links.loads(token, max_age=SESSION_LIFETIME)
+        except (BadData, ValueError, TypeError):
+            return None
+        return url if ref == row["ref"] else None
+
     @app.post("/buy/<sku>")
     def buy(sku):
-        if request.headers.get("Origin") != shop:
+        retry = request.form.get("restart")
+        if request.headers.get("Origin") != (public if retry else shop):
             abort(403)
         offer = offers.get(sku)
         if offer is None:
             abort(404)
+        if retry:
+            prior = owned(retry)
+            if prior["sku"] != sku or not can_restart(prior):
+                abort(409)
+        previous = previous_checkout(sku, retry)
+        if previous is not None:
+            return redirect(url_for("receipt", ref=previous["ref"]), code=303)
         ref, browser = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
         try:
             session, url = provider.start(offer.product, ref, f"{public}/receipt/{ref}")
@@ -133,6 +190,10 @@ def create_app():
         response = redirect(url, code=303)
         response.set_cookie("__Host-vpc-" + ref, browser, secure=True, httponly=True,
                             samesite="Lax", path="/", max_age=ACCESS_SECONDS + SESSION_LIFETIME)
+        # Keep the original validated provider URL only for this checkout's lifetime.
+        response.set_cookie("__Host-continue-" + ref, resume_links.dumps([ref, url]),
+                            secure=True, httponly=True, samesite="Lax", path="/",
+                            max_age=SESSION_LIFETIME)
         return response
 
     @app.post("/events")
@@ -154,13 +215,12 @@ def create_app():
         return "", 200
 
     def owned(ref):
-        cookie = request.cookies.get("__Host-vpc-" + ref, "")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{32}", ref):
             abort(404)
         row = ledger.lookup(ref)
-        if not row or not secrets.compare_digest(row["browser"], hashlib.sha256(cookie.encode()).hexdigest()):
+        if not row or not browser_matches(row):
             abort(404)
-        if row["blocked"] or (row["granted"] and time.time() >= row["granted"] + ACCESS_SECONDS):
+        if not current(row):
             abort(410)
         return row
 
@@ -168,10 +228,11 @@ def create_app():
     def receipt(ref):
         row = owned(ref)
         if not row["granted"]:
-            return render_template("receipt.html", status="pending"), 202
+            return render_template("receipt.html", status="pending", sale=row,
+                                   resume=resume_url(row), restart=can_restart(row)), 202
         links = [(OFFERS[n].title.removesuffix(" · Printable Pack"),
                   tickets.dumps([ref, row["payment"], n])) for n in OFFERS[row["sku"]].files]
-        return render_template("receipt.html", status="ready", links=links, ref=ref)
+        return render_template("receipt.html", status="ready", links=links, ref=ref, sale=row)
 
     @app.post("/file/<ref>")
     def download(ref):

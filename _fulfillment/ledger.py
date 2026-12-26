@@ -83,6 +83,16 @@ class Ledger:
                 SELECT 1 FROM holds WHERE order_id = sales.paid_order
                 ) AS blocked FROM sales WHERE ref=?""", (ref,)).fetchone()
 
+    def recent(self, refs):
+        if not refs:
+            return []
+        marks = ",".join("?" for _ in refs)
+        with self.transaction() as db:
+            return db.execute(f"""SELECT sales.*, EXISTS(
+                SELECT 1 FROM holds WHERE order_id = sales.paid_order
+            ) AS blocked FROM sales WHERE ref IN ({marks})
+            ORDER BY granted IS NOT NULL DESC, created DESC, rowid DESC""", refs).fetchall()
+
     def receive(self, envelope, now):
         require(isinstance(envelope, dict))
         require(envelope.get("storeId") == self.store and envelope.get("mode") == self.mode)
