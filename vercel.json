@@ -1,0 +1,7 @@
+{
+  "git": {
+    "deploymentEnabled": {
+      "free/journal-label-fit": false
+    }
+  }
+}
