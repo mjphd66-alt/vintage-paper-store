@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Your printables | Vintage Paper Co.</title>
+<style>
+* { box-sizing: border-box; }
+body { background: #fbf8ef; color: #252c25; margin: 0; font: 1.08rem/1.55 Georgia, serif; }
+main { max-width: 40rem; margin: 5vh auto; padding: 0 6%; }
+header { color: #91452d; padding-bottom: 1rem; border-bottom: 1px solid #d7cdb8; }
+h1 { color: #233f35; font-size: clamp(2rem, 5vw, 3rem); font-weight: normal; line-height: 1.1; }
+button, a { display: block; width: 100%; color: white; background: #233f35;
+  font: 600 1rem/1.4 sans-serif; padding: .95rem; margin-block: .7rem;
+  border: none; border-radius: 3px; cursor: pointer; text-decoration: none; text-align: center; }
+button:hover, a:hover { background: #91452d; }
+small { color: #655e4f; }
+</style>
+</head>
+<body>
+<main>
+<header>❦ Vintage Paper Co.</header>
+{% if status == "ready" %}
+<h1>Your printables are ready</h1>
+<p>Save each PDF on this device. Your receipt works in this browser for 24 hours.
+If a download button expires after ten minutes, refresh this page.</p>
+{% for title, ticket in links %}
+<form method="post" action="{{ url_for('download', ref=ref) }}">
+  <input type="hidden" name="ticket" value="{{ ticket }}">
+  <button type="submit">{{ title }} · PDF ↓</button>
+</form>
+{% endfor %}
+<small>Print from page 3 onward at actual size on US Letter paper. Personal use only.</small>
+{% elif status == "pending" %}
+<h1>Checking your payment</h1>
+<p>Payment confirmation can take a few moments. Wait a minute and check again in this browser.</p>
+<a href="">Check again</a>
+{% else %}
+<h1>We can’t open this page</h1>
+<p>Return to your receipt in the browser you used for checkout and refresh the page.</p>
+{% endif %}
+{% if status != "ready" %}
+<p>If you’ve already paid, please don’t pay again. Keep your order reference handy.</p>
+<a href="{{ help_url }}">Contact the shop</a>
+{% endif %}
+</main>
+</body>
+</html>

@@ -222,7 +222,7 @@ def home_page():
         <p>Get {SHEETS} artwork sheets for ${BUNDLE_PRICE} instead of ${TOTAL} separately.
         Download nine individual PDFs after payment.</p>
         <p class="note">The files total {PAGES} pages including covers and guides.
-        The page count at checkout is out of date.</p>
+        Each pack starts with a cover and a printing guide.</p>
       </div>
       <div>
         <a class="button buy" href="{checkout()}">Get all nine · ${BUNDLE_PRICE} USD <span aria-hidden="true">→</span></a>
