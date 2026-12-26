@@ -165,6 +165,10 @@ async function receive(request, env) {
   if (row.granted && row.order_id === order && !checkout && row.payment === event) return reply(200)
   const issue = issueFor(row, data, event, order, checkout)
   if (issue) return review(issue)
+  if (isArchive(row.sku) && (!checkout || own(data, "orderMetadata"))) {
+    const pin = await env.DB.prepare("SELECT revision FROM archive_pins WHERE ref=?").bind(row.ref).first()
+    if (!pin || data.orderMetadata.archiveRevision !== pin.revision) return review("catalog_binding")
+  }
   // Persist the verified amounts before the grant. If the second write
   // fails, evidence alone gives no access and a retry can finish the update.
   if (!checkout) {
@@ -194,7 +198,7 @@ async function receive(request, env) {
 async function createSession(env, offer, ref) {
   const body = JSON.stringify({
     productId: offer.product, currency: "USD", allowPromotionCodes: false,
-    orderMerchantExternalId: ref, metadata: { catalogProduct: offer.product },
+    orderMerchantExternalId: ref, metadata: { catalogProduct: offer.product, archiveRevision: offer.revision },
     expiresInSeconds: ttl, successUrl: `${env.DELIVERY_ORIGIN}/receipt/${ref}`
   })
   const stamp = String(now())
@@ -222,6 +226,76 @@ async function document(env, fingerprint, stream) {
   requireThat(item?.size > 0 && item.checksums?.sha256 && hex(item.checksums.sha256) === fingerprint, 503)
   return item
 }
+const isArchive = sku => /^arc-[a-z][a-z0-9-]{0,39}$/.test(sku)
+
+async function archiveFor(env, row) {
+  const release = await env.DB.prepare(`SELECT a.* FROM archive_releases a JOIN archive_pins p
+    USING(revision,sha256,byte_count,filename)
+    WHERE p.ref=? AND a.store=? AND a.mode=? AND a.sku=? AND a.product=?
+      AND a.title=? AND a.usd=? AND a.state IN ('listed','retained')
+      AND NOT EXISTS (SELECT 1 FROM reversals WHERE store=a.store AND mode=a.mode AND order_id=?)`)
+    .bind(row.ref, row.store, row.mode, row.sku, row.product, row.title, row.usd, row.order_id).first()
+  requireThat(release, 410)
+  return release
+}
+
+async function archiveBytes(env, release) {
+  const { sha256, byte_count: size } = release
+  requireThat(/^[a-f0-9]{64}$/.test(sha256) && Number.isInteger(size) && size >= 22 && size <= 8388608, 503)
+  const item = await env.BUCKET.get(sha256 + ".zip")
+  requireThat(item?.size === size && item.body, 503)
+  // Verify the very bytes returned, even when the object metadata looks correct.
+  const data = new Uint8Array(await new Response(item.body).arrayBuffer())
+  requireThat(data.length === size && hex(await crypto.subtle.digest("SHA-256", data)) === sha256, 503)
+  const view = new DataView(data.buffer)
+  requireThat(view.getUint32(0) === 0x504b0304, 503)
+  for (let i = size - 22; i >= Math.max(0, size - 65557); --i) {
+    if (view.getUint32(i) === 0x504b0506 && i + 22 + view.getUint16(i + 20, true) === size) return data
+  }
+  throw reply(503)
+}
+
+function archiveClaim(release) {
+  return [release.sku, release.revision, release.sha256, release.byte_count, release.filename]
+}
+
+function archivePaid(row) {
+  return row?.granted && row.checked && row.payment && row.order_id
+    && Number.isSafeInteger(row.tax_cents) && row.tax_cents >= 0
+    && row.charged_cents === cents(row.usd) + row.tax_cents
+}
+
+async function archiveTicket(env, row, release) {
+  requireThat(archivePaid(row), 410)
+  await archiveBytes(env, release)
+  await archiveFor(env, row)
+  const deadline = Math.min(now() + ticketLife, row.granted + access)
+  requireThat(deadline > now(), 410)
+  const data = ticketBody(row, archiveClaim(release), deadline)
+  const mac = base64(await crypto.subtle.sign("HMAC", await ticketKey(env), data))
+  return `<form method="post" action="/file/${row.ref}">
+    <input type="hidden" name="ticket" value="zip.${deadline}.${mac}">
+    <button>Download ${escape(release.filename)} · ZIP</button></form>`
+}
+
+async function archiveDownload(env, row, token) {
+  const [, , deadline, mac] = token
+  requireThat(archivePaid(row), 410)
+  const release = await archiveFor(env, row)
+  const data = ticketBody(row, archiveClaim(release), Number(deadline))
+  requireThat(await crypto.subtle.verify("HMAC", await ticketKey(env), bytes(mac), data), 403)
+  const content = await archiveBytes(env, release)
+  const fresh = await browserQuery(env, row.owner, " AND r.ref=?", row.ref).first()
+  requireThat(archivePaid(fresh) && fresh.payment === row.payment, 410)
+  const current = await archiveFor(env, fresh)
+  requireThat(JSON.stringify(archiveClaim(current)) === JSON.stringify(archiveClaim(release))
+    && Number(deadline) > now(), 410)
+  return reply(200, content, {
+    "Content-Type": "application/zip",
+    "Content-Disposition": `attachment; filename="${release.filename}"`
+  })
+}
+
 async function ticketKey(env) {
   const raw = bytes(env.TICKET_SECRET)
   requireThat(raw.length >= 32, 503)
@@ -259,8 +333,14 @@ function browserQuery(env, owner, suffix, ...args) {
 async function download(request, env, row, ctx) {
   requireThat(row.granted && row.checked && row.payment, 403)
   const form = new URLSearchParams(new TextDecoder().decode(await limited(request, 1024)))
-  const token = /^(\d{2})\.(\d{10})\.([A-Za-z0-9+/]{43}=)$/.exec(form.get("ticket"))
+  const token = /^(zip|\d{2})\.(\d{10})\.([A-Za-z0-9+/]{43}=)$/.exec(form.get("ticket"))
   requireThat(token && Number(token[2]) > now(), 410)
+  if (isArchive(row.sku)) {
+    requireThat(token[1] === "zip", 403)
+    const response = await archiveDownload(env, row, token)
+    await observe(env, row, row.sku, ctx)
+    return response
+  }
   const [, pack, deadline, mac] = token
   const docs = JSON.parse(row.documents)
   const valid = await crypto.subtle.verify("HMAC", await ticketKey(env), bytes(mac),
@@ -275,6 +355,10 @@ async function download(request, env, row, ctx) {
     "Content-Type": "application/pdf",
     "Content-Disposition": `attachment; filename="printables-${pack}.pdf"`
   })
+  await observe(env, row, pack, ctx)
+  return response
+}
+async function observe(env, row, pack, ctx) {
   // Keep best-effort evidence off the critical path on Workers.
   async function noteResponse() {
     try {
@@ -284,7 +368,6 @@ async function download(request, env, row, ctx) {
   }
   if (ctx?.waitUntil) ctx.waitUntil(noteResponse())
   else await noteResponse()
-  return response
 }
 function page(env, status, title, content) {
   return reply(status, `<!doctype html><html lang="en"><meta charset="utf-8">
@@ -304,15 +387,16 @@ function page(env, status, title, content) {
 }
 const label = row => `<strong>${escape(row.title)}</strong> · $${escape(row.usd)} USD before tax`
 async function receipt(env, row) {
+  const release = isArchive(row.sku) ? await archiveFor(env, row) : null
   if (row.granted) {
     const amount = row.charged_cents == null ? "" :
       "<p>Paid $" + (row.charged_cents / 100).toFixed(2) + " USD, including $" + (row.tax_cents / 100).toFixed(2) + " tax.</p>"
     return page(env, 200, "Your printables are ready", `${label(row)}${amount}
-      <p>Save each PDF in this browser within 24 hours of confirmation.
-      Refresh this receipt to renew the ten-minute download buttons.</p>${await tickets(env, row)}`)
+      <p>Save ${release ? "the ZIP" : "each PDF"} in this browser within 24 hours of confirmation.
+      Refresh this receipt to renew the ten-minute download buttons.</p>${release ? await archiveTicket(env, row, release) : await tickets(env, row)}`)
   }
   const reference = "<strong>" + escape(row.ref.slice(0, 12)) + "</strong>"
-  if (row.review) {
+  if (row.review || (release && release.state !== "listed")) {
     return page(env, 202, "Payment needs review", label(row) +
       "<p>We received a checkout update but could not verify all details. Do not pay again.</p>" +
       "<p>Contact the shop with reference " + reference +
@@ -336,27 +420,44 @@ async function buy(request, env, sku, token, owner) {
   const form = new URLSearchParams(new TextDecoder().decode(await limited(request, 1024)))
   const restart = form.get("restart")
   requireThat(request.headers.get("Origin") === (restart ? env.DELIVERY_ORIGIN : env.SHOP_ORIGIN), 403)
-  requireThat(own(OFFERS, sku), 404)
+  const archive = isArchive(sku)
+  const offer = archive ? await env.DB.prepare(
+    "SELECT * FROM archive_releases WHERE store=? AND mode=? AND sku=? AND state='listed'")
+    .bind(env.WAFFO_STORE_ID, MODE, sku).first() : OFFERS[sku]
+  requireThat(offer, 404)
+  if (archive) requireThat(!Object.values(OFFERS).some(pdf => pdf.product === offer.product), 503)
   const prior = await browserQuery(env, owner,
-    ` AND (sku=? OR (sku='bundle' AND granted IS NOT NULL))
-      ORDER BY granted IS NOT NULL DESC, review DESC, r.order_id IS NOT NULL DESC, created DESC, r.rowid DESC LIMIT 1`, sku).first()
+    ` AND (sku=? OR (?=0 AND sku='bundle' AND granted IS NOT NULL))
+      ORDER BY granted IS NOT NULL DESC, review DESC, r.order_id IS NOT NULL DESC, created DESC, r.rowid DESC LIMIT 1`, sku, Number(archive)).first()
   if (prior && (!restart || restart !== prior.ref || prior.review || prior.order_id || prior.created + ttl > now())) {
     return reply(303, null, { Location: "/receipt/" + prior.ref })
   }
   requireThat(!restart || prior?.ref === restart, 409)
-  const offer = OFFERS[sku]
+  if (restart && archive) requireThat((await archiveFor(env, prior)).revision === offer.revision, 409)
   // No checkout if the release is missing or the service is not provisioned.
   await ticketKey(env)
   await rsa(env.WAFFO_WEBHOOK_KEY, false)
-  for (const fingerprint of Object.values(offer.documents)) await document(env, fingerprint, false)
+  if (archive) await archiveBytes(env, offer)
+  else for (const fingerprint of Object.values(offer.documents)) await document(env, fingerprint, false)
   const ref = random()
   const created = now()
   const [session, url] = await createSession(env, offer, ref)
-  await env.DB.prepare(`INSERT INTO receipts
+  const insert = env.DB.prepare(`INSERT INTO receipts
     (ref,store,mode,owner,sku,product,title,usd,documents,created,session,resume_url)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`)
     .bind(ref, env.WAFFO_STORE_ID, MODE, owner, sku, offer.product, offer.title, offer.usd,
-      JSON.stringify(offer.documents), created, session, url).run()
+      JSON.stringify(offer.documents || {}), created, session, url)
+  if (archive) {
+    // A stale release makes the scalar subquery NULL. The NOT NULL constraint
+    // then rolls back the entire D1 batch before we redirect to the provider.
+    const pin = env.DB.prepare(`INSERT INTO archive_pins(ref,revision,sha256,byte_count,filename)
+      VALUES(?, (SELECT revision FROM archive_releases WHERE store=? AND mode=? AND sku=? AND revision=?
+        AND product=? AND title=? AND usd=? AND sha256=? AND byte_count=? AND filename=? AND state='listed'),
+        ?,?,?)`)
+      .bind(ref, env.WAFFO_STORE_ID, MODE, sku, offer.revision, offer.product, offer.title, offer.usd,
+        offer.sha256, offer.byte_count, offer.filename, offer.sha256, offer.byte_count, offer.filename)
+    await env.DB.batch([insert, pin])
+  } else await insert.run()
   return reply(303, null, { Location: url,
     "Set-Cookie": `__Host-paper=${token}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=${access + ttl}` })
 }
@@ -372,7 +473,7 @@ async function handle(request, env, ctx) {
   const existing = /(?:^|;\s*)__Host-paper=([A-Za-z0-9_-]{32})(?:;|$)/.exec(request.headers.get("Cookie"))
   const token = existing?.[1] || random()
   const owner = hex(await digest(token))
-  const start = /^\/buy\/(\d{2}|bundle)$/.exec(path)
+  const start = /^\/buy\/(\d{2}|bundle|arc-[a-z][a-z0-9-]{0,39})$/.exec(path)
   if (post && start) {
     requireThat(/^MER_[A-Za-z0-9]+$/.test(env.WAFFO_MERCHANT_ID), 503)
     return buy(request, env, start[1], token, owner)
@@ -380,7 +481,7 @@ async function handle(request, env, ctx) {
   if (request.method === "GET" && path === "/purchases") {
     const recent = await browserQuery(env, owner, " ORDER BY created DESC LIMIT 50").all()
     const links = recent.results.map(row => `<section>${label(row)}<br>
-      <a href="/receipt/${row.ref}">${row.granted ? "Open receipt" : row.review ? "Needs review" : "Check status"}</a></section>`)
+      <a href="/receipt/${row.ref}">${isArchive(row.sku) ? "Check receipt and availability" : row.granted ? "Open receipt" : row.review ? "Needs review" : "Check status"}</a></section>`)
     return page(env, 200, "My downloads", links.join("") ||
       "No recent checkouts here. Try the same device and browser you used to pay.")
   }

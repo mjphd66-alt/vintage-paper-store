@@ -123,6 +123,7 @@ class Ledger:
         with self.transaction() as db:
             db.executescript(SCHEMA)
             db.executescript(Path(__file__).with_name("reviews.sql").read_text(encoding="utf-8"))
+            db.executescript(Path(__file__).with_name("archives.sql").read_text(encoding="utf-8"))
             db.execute("INSERT OR IGNORE INTO identity VALUES(1,?,?)", (store, mode))
             require(tuple(db.execute("SELECT store,mode FROM identity").fetchone()) == (store, mode))
 
@@ -137,11 +138,37 @@ class Ledger:
         finally:
             db.close()
 
-    def register(self, ref, session, browser, sku, offer, now):
+    def register(self, ref, session, browser, sku, offer, now, archive=None):
         with self.transaction() as db:
             db.execute("""INSERT INTO sales(ref,session,browser,sku,product,title,usd,created)
                           VALUES(?,?,?,?,?,?,?,?)""",
                        (ref, session, browser, sku, offer.product, offer.title, str(offer.price), now))
+
+            if archive is not None:
+                # The release may have changed while the provider was responding.
+                if self._listed(db, sku) != archive:
+                    raise sqlite3.IntegrityError("Release changed during checkout")
+                db.execute("INSERT INTO archive_pins(ref,revision,sha256,byte_count,filename) VALUES(?,?,?,?,?)",
+                           (ref, archive["revision"], archive["sha256"], archive["byte_count"], archive["filename"]))
+
+    def _listed(self, db, sku):
+        return db.execute("""SELECT * FROM archive_releases
+            WHERE store=? AND mode=? AND sku=? AND state='listed'""", (self.store, self.mode, sku)).fetchone()
+
+    def listed(self, sku):
+        with self.transaction() as db:
+            return self._listed(db, sku)
+
+    def pinned(self, row):
+        # A changed object, a deleted mapping and a missing pin all fail closed.
+        with self.transaction() as db:
+            return db.execute("""SELECT a.* FROM archive_releases a JOIN archive_pins p
+                USING(revision,sha256,byte_count,filename)
+                WHERE p.ref=? AND a.store=? AND a.mode=? AND a.sku=? AND a.product=?
+                AND a.title=? AND a.usd=? AND a.state IN ('listed','retained')
+                AND NOT EXISTS (SELECT 1 FROM holds WHERE order_id=?)""",
+                (row["ref"], self.store, self.mode, row["sku"], row["product"], row["title"], row["usd"],
+                 row["paid_order"] or row["checkout_order"])).fetchone()
 
     def note_response(self, ref, pack, now):
         # Optional evidence must never block a purchase on an older or busy database.
@@ -204,6 +231,10 @@ class Ledger:
                     raise ValueError("Missing receipt and order")
                 else:
                     reason = event_issue(row, data, event, order, checkout)
+                    if not reason and row["sku"].startswith("arc-") and (not checkout or "orderMetadata" in data):
+                        pin = db.execute("SELECT revision FROM archive_pins WHERE ref=?", (row["ref"],)).fetchone()
+                        if not pin or data["orderMetadata"].get("archiveRevision") != pin["revision"]:
+                            reason = "catalog_binding"
                     if not reason and db.execute("""SELECT 1 FROM sales WHERE ref<>? AND
                             (checkout_order=? OR paid_order=? OR payment=?)""",
                             (row["ref"], order, order, None if checkout else event)).fetchone():

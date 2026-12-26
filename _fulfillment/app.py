@@ -2,6 +2,7 @@
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import secrets
 import sqlite3
 import time
 from urllib.parse import urlsplit
+from zipfile import is_zipfile
 
 from flask import Flask, abort, redirect, render_template, request, send_file, url_for
 from itsdangerous import BadData, URLSafeTimedSerializer
@@ -72,7 +74,8 @@ def create_app():
     shop = origin(os.environ["SHOP_ORIGIN"])
     if mode not in {"test", "prod"} or not re.fullmatch(r"STO_[A-Za-z0-9]+", store):
         raise ValueError("Invalid mode or store")
-    offers = offers_for(mode)
+    archives_only = os.environ.get("DELIVERY_ARCHIVES_ONLY") == "1"
+    offers = {} if archives_only else offers_for(mode)
     provider = Pancake(os.environ["WAFFO_MERCHANT_ID"],
                        private_path("WAFFO_PRIVATE_KEY_FILE").read_bytes(),
                        private_path("WAFFO_WEBHOOK_KEY_FILE").read_bytes())
@@ -86,7 +89,7 @@ def create_app():
     if not files.is_dir() or files.is_symlink() or files.resolve().is_relative_to(ROOT):
         raise ValueError("Missing private files")
     file_map = {}
-    for pack in PACKS:
+    for pack in (() if archives_only else PACKS):
         path = files / f"pack-{pack.number}.pdf"
         if path.is_symlink() or not path.is_file() or path.resolve().parent != files.resolve():
             raise ValueError("Invalid pack file")
@@ -118,6 +121,35 @@ def create_app():
     def message(error):
         return render_template("receipt.html", status="error"), error.code
 
+    def archive_bytes(release):
+        # Read a bounded snapshot, verify it and serve those exact bytes.
+        if (not release or not re.fullmatch("[0-9a-f]{64}", release["sha256"])
+                or not 22 <= release["byte_count"] <= 8388608):
+            abort(410)
+        path = files / (release["sha256"] + ".zip")
+        try:
+            if (files.is_symlink() or path.is_symlink() or not path.is_file()
+                    or path.resolve().parent != files or path.stat().st_size != release["byte_count"]):
+                abort(503)
+            with path.open("rb") as stream:
+                data = stream.read(release["byte_count"] + 1)
+        except OSError:
+            abort(503)
+        if (len(data) != release["byte_count"] or hashlib.sha256(data).hexdigest() != release["sha256"]
+                or not data.startswith(b"PK\x03\x04") or not is_zipfile(BytesIO(data))):
+            abort(503)
+        return data
+
+    def archive_paid(row):
+        return (row["granted"] and row["payment"] and row["checkout_order"]
+                and row["checkout_order"] == row["paid_order"]
+                and type(row["tax_cents"]) is int and row["tax_cents"] >= 0
+                and row["charged_cents"] == int(Decimal(row["usd"]) * 100) + row["tax_cents"])
+
+    def archive_claim(row, release):
+        binding = [row["sku"], release["revision"], release["sha256"], release["byte_count"], release["filename"]]
+        return [row["ref"], row["payment"], "zip", hashlib.sha256(json.dumps(binding).encode()).hexdigest()]
+
     def current(row):
         deadline = (row["granted"] or row["created"]) + ACCESS_SECONDS
         if not row["granted"]:
@@ -141,7 +173,7 @@ def create_app():
     def previous_checkout(sku, retry):
         pending = None
         for row in purchases():
-            if row["sku"] != sku and not (row["granted"] and row["sku"] == "bundle"):
+            if row["sku"] != sku and not (sku in OFFERS and row["granted"] and row["sku"] == "bundle"):
                 continue
             if row["granted"] or row["paid_order"] or row["checkout_order"] or row["review"]:
                 return row
@@ -170,21 +202,30 @@ def create_app():
         retry = request.form.get("restart")
         if request.headers.get("Origin") != (public if retry else shop):
             abort(403)
+        archive = ledger.listed(sku) if re.fullmatch("arc-[a-z][a-z0-9-]{0,39}", sku) else None
         offer = offers.get(sku)
+        if archive:
+            if archive["product"] in {item.product for item in offers.values()}:
+                abort(503)
+            offer = Offer(archive["product"], archive["title"], Decimal(archive["usd"]), (sku,))
         if offer is None:
             abort(404)
         if retry:
             prior = owned(retry)
-            if prior["sku"] != sku or not can_restart(prior):
+            if (prior["sku"] != sku or not can_restart(prior)
+                    or (archive and ledger.pinned(prior) != archive)):
                 abort(409)
         previous = previous_checkout(sku, retry)
         if previous is not None:
             return redirect(url_for("receipt", ref=previous["ref"]), code=303)
+        if archive:
+            archive_bytes(archive)
         ref, browser = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
         try:
-            session, url = provider.start(offer.product, ref, f"{public}/receipt/{ref}")
+            session, url = provider.start(offer.product, ref, f"{public}/receipt/{ref}",
+                                          revision=archive["revision"] if archive else None)
             ledger.register(ref, session, hashlib.sha256(browser.encode()).hexdigest(),
-                            sku, offer, int(time.time()))
+                            sku, offer, int(time.time()), archive)
         except (ProviderError, sqlite3.Error):
             abort(503)
         response = redirect(url, code=303)
@@ -220,16 +261,31 @@ def create_app():
         row = ledger.lookup(ref)
         if not row or not browser_matches(row):
             abort(404)
-        if not current(row):
+        if not current(row) or (not row["sku"].startswith("arc-") and row["sku"] not in offers):
             abort(410)
         return row
 
     @app.get("/receipt/<ref>")
     def receipt(ref):
         row = owned(ref)
+        archive = row["sku"].startswith("arc-")
+        if archive:
+            release = ledger.pinned(row)
+            if not release:
+                abort(410)
+            if row["granted"]:
+                if not archive_paid(row):
+                    abort(410)
+                archive_bytes(release)
+                if not current(row) or ledger.pinned(row) != release:
+                    abort(410)
+                token = tickets.dumps(archive_claim(row, release))
+                return render_template("receipt.html", status="ready", ref=ref, sale=row,
+                                       archive=release, links=[(release["filename"], token)])
         if not row["granted"]:
-            return render_template("receipt.html", status="review" if row["review"] else "pending", sale=row,
-                                   resume=resume_url(row), restart=can_restart(row)), 202
+            review = row["review"] or (archive and release["state"] != "listed")
+            return render_template("receipt.html", status="review" if review else "pending", sale=row,
+                                   resume=None if review else resume_url(row), restart=not review and can_restart(row)), 202
         links = [(OFFERS[n].title.removesuffix(" · Printable Pack"),
                   tickets.dumps([ref, row["payment"], n])) for n in OFFERS[row["sku"]].files]
         return render_template("receipt.html", status="ready", links=links, ref=ref, sale=row)
@@ -242,9 +298,29 @@ def create_app():
         if not row["granted"]:
             abort(403)
         try:
-            owner, payment, number = tickets.loads(request.form.get("ticket", ""), max_age=TICKET_SECONDS)
+            value, issued = tickets.loads(request.form.get("ticket", ""), max_age=TICKET_SECONDS,
+                                          return_timestamp=True)
         except (BadData, ValueError, TypeError):
             abort(410)
+        if row["sku"].startswith("arc-"):
+            release = ledger.pinned(row)
+            if not release or not archive_paid(row):
+                abort(410)
+            if value != archive_claim(row, release):
+                abort(403)
+            data = archive_bytes(release)
+            fresh = owned(ref)
+            if (time.time() >= issued.timestamp() + TICKET_SECONDS or fresh["payment"] != row["payment"]
+                    or not archive_paid(fresh)
+                    or ledger.pinned(fresh) != release):
+                abort(410)
+            response = send_file(BytesIO(data), mimetype="application/zip", as_attachment=True,
+                                 download_name=release["filename"], etag=False, conditional=False)
+            ledger.note_response(ref, row["sku"], int(time.time()))
+            return response
+        if not isinstance(value, list) or len(value) != 3 or row["sku"] not in OFFERS:
+            abort(403)
+        owner, payment, number = value
         if (owner != ref or payment != row["payment"]
                 or number not in OFFERS[row["sku"]].files):
             abort(403)

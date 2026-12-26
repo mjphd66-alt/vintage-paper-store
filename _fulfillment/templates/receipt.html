@@ -33,7 +33,7 @@ footer a { flex: 1 1 9rem; margin: 0; font-size: .88rem; }
 {% for item in purchases %}
 <section class="item">
   <strong>{{ item.title }}</strong>
-  <small>${{ item.usd }} USD before tax · {{ "Ready to download" if item.granted else "Needs review" if item.review else "Payment unconfirmed" }}</small>
+  <small>${{ item.usd }} USD before tax · {% if item.sku.startswith("arc-") %}Check receipt and file availability{% else %}{{ "Ready to download" if item.granted else "Needs review" if item.review else "Payment unconfirmed" }}{% endif %}</small>
   <a href="{{ url_for('receipt', ref=item.ref) }}">{{ "Open receipt" if item.granted else "Check status" }}</a>
 </section>
 {% endfor %}
@@ -46,15 +46,15 @@ footer a { flex: 1 1 9rem; margin: 0; font-size: .88rem; }
 {% if sale.charged_cents is not none %}
 <p>Paid ${{ "%.2f"|format(sale.charged_cents / 100) }} USD, including ${{ "%.2f"|format(sale.tax_cents / 100) }} tax.</p>
 {% endif %}
-<p>Save each PDF on this device. Your receipt works in this browser for 24 hours.
+<p>{% if archive %}Save the ZIP on this device and extract its contents.{% else %}Save each PDF on this device.{% endif %} Your receipt works in this browser for 24 hours.
 If a download button expires after ten minutes, refresh this page.</p>
 {% for title, ticket in links %}
 <form method="post" action="{{ url_for('download', ref=ref) }}">
   <input type="hidden" name="ticket" value="{{ ticket }}">
-  <button type="submit">{{ title }} · PDF ↓</button>
+  <button type="submit">{{ title }} · {{ "ZIP" if archive else "PDF" }} ↓</button>
 </form>
 {% endfor %}
-<small>Print from page 3 onward at actual size on US Letter paper. Personal use only.</small>
+{% if not archive %}<small>Print from page 3 onward at actual size on US Letter paper. Personal use only.</small>{% endif %}
 {% elif status == "review" %}
 <h1>Payment needs review</h1>
 <p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD before tax</small></p>

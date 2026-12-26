@@ -4,7 +4,7 @@ This is an optional Python 3.11+ WSGI service for a single store. Building or ru
 
 ```sh
 python -m pip install -r _fulfillment/requirements.txt
-python -m unittest -v _fulfillment.test_service
+python -m unittest -v _fulfillment.test_service _fulfillment.test_archives
 ```
 
 Tests use generated RSA key pairs, an in-process mock for the provider, and synthetic files. They make no merchant requests.
@@ -62,7 +62,7 @@ The fixed USD policy uses the following checks.
 
 ### Installation and reconciliation
 
-Back up the ledger first. Python adds the tables in `reviews.sql` on initialization. Include that file alongside the Python module. New Worker builds include them in their generated schema. For an existing Worker, apply only `reviews.sql` to the matching D1 database before updating the module. Keep the existing receipts, stored documents, origin and ticket configuration.
+Follow the [additive upgrade steps](#upgrade-without-replacing-receipts) even for PDF-only installations. No product is enabled by these migrations.
 
 For a local, read-only checklist, see [首单与售后核对](receipt_check.md). Keep the checker, snapshots and reports outside every web root. The optional service observation records the first prepared file response per receipt and pack. Missing observations do not establish that a download failed. Include these rows in the ledger retention policy.
 
@@ -97,6 +97,36 @@ shop.example {
 
 Before switching traffic, check the shop origin, canonical URLs, payment provider domain approval, support address, independent backups and rollback process. Keep old receipts and support available through the transition. Reconcile earlier orders against merchant records before issuing replacement access. Never infer a right to download from a return URL or a screenshot.
 
+## Optional private ZIP releases
+
+A fresh installation has no archive offers. The static PDF storefront does not publish any archive products. Both services look up releases in a private ledger scoped to one store and environment. Keep the registry, database copies, binaries and test output outside source control and web roots.
+
+### Upgrade without replacing receipts
+
+1. Back up the ledger and private objects consistently. Rehearse on a disposable copy. Keep existing origins, mode, secrets, cookies, PDF mappings and objects stable.
+2. Include both `reviews.sql` and `archives.sql` beside the Python ledger module. Initialization applies them idempotently. A fresh Worker database uses only the generated schema. For an existing D1 database review and apply the two additive scripts in that order before updating the module. Skip migrations already present. Never replay the base schema over an existing ledger.
+3. Confirm the original receipt count, grants, deadlines and PDF tickets are unchanged. Archive pins must be empty on the first upgrade. Never backfill, convert a PDF order, or repoint a pin to a replacement file. Keep the mixed installation for existing customers.
+4. For a **new ZIP-only installation**, set `DELIVERY_ARCHIVES_ONLY=1` for Python, or select `--archives-only` instead of `--approved` for the Worker. Python still needs a private mode directory. It skips the PDF test mapping. To build the test Worker pass `--sandbox-products` with an empty JSON object in a separate file. Never share databases, storage or credentials between modes.
+
+### Provision one release privately
+
+Use a trusted operator connection and bound parameters. The service has no catalog editing route.
+
+```sql
+INSERT INTO archive_releases
+  (store, mode, sku, revision, product, title, usd, sha256, byte_count, filename)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+```
+
+- Use the exact store, mode, merchant product and checkout title. Reserve a separate product for every revision, distinct from any PDF product. Use a stable SKU starting with `arc-` followed by a lowercase letter and up to 39 lowercase letters, digits or hyphens. The immutable revision allows 1–40 ASCII letters, digits, dots, underscores or hyphens. The USD net price is positive text with exactly two decimals.
+- Review the contents, permissions and integrity of a nonempty, standard, single-volume ZIP before approval. Compute the byte count and lowercase SHA-256 over its final bytes. The maximum is 8 MiB because delivery verifies a bounded in-memory copy. Keep the immutable object under its digest plus `.zip` in the private mode directory or private R2 bucket. Choose a separate download name ending in `.zip` with a letter first and only ASCII letters, digits, underscores or hyphens in the stem, at most 96 characters including the extension.
+- A row starts as `draft`. After independent approval, change only its state. Exactly one revision per SKU may be `listed` for sale. For a replacement, switch the prior row to `retained` and list the new row in one transaction. Retained versions still serve their original receipts. Preserve the rows and objects. Use `revoked` to stop a release, including already issued buttons. Treat withdrawal as final. Never recycle identifiers.
+- A reviewed storefront can POST the SKU to the existing buy route. The server chooses the revision, object and name, verifies storage and records the pin with the receipt. Confirm that the signed order returns both `catalogProduct` and `archiveRevision` in order metadata. Missing evidence requires review. An existing browser receipt for this SKU still leads to its original purchase.
+- Both ticket issuance and file delivery require matching proof, the original browser, an active window, a matching listed or retained release and verified bytes. A reversal, missing pin, changed mapping or unavailable object blocks delivery. Reconcile the original transaction without requesting another payment. A snapshot cannot verify live availability.
+- To pause new sales, retain active releases and remove their storefront controls. Keep a compatible service for existing receipts and pending notifications. Do not roll back the ledger over later payments or reversals.
+
+Run the offline suite below with synthetic inputs before any separate provider or deployment checks. The Worker tests use local SQLite, an in-memory bucket substitute and an in-process payment stub. They do not exercise hosted bindings or prove settlement.
+
 ## Cloudflare Worker option
 
 This stateless HTTP service uses a private R2 bucket and a dedicated D1 database. Run it on the service paths in the Caddy example above, with the separately built storefront served at the same origin or a same-site sibling. Expose purchase controls only for the offers selected for release. Use HTTPS and keep caching disabled on service paths.
@@ -106,7 +136,7 @@ This stateless HTTP service uses a private R2 bucket and a dedicated D1 database
 Install the Python dependencies described above and use Node 24 or newer with Web Crypto and SQLite. The checks use temporary databases, throwaway signing keys, an in-process HTTP substitute and synthetic bytes. Both implementations consume the shared payment and settlement cases in `payment_cases.json` and `settlement_cases.json`.
 
 ```sh
-python -m unittest -v _fulfillment.test_service _fulfillment.test_worker
+python -m unittest -v _fulfillment.test_service _fulfillment.test_archives _fulfillment.test_worker
 ```
 
 ### Build one environment

@@ -52,6 +52,7 @@ class Flow(unittest.TestCase):
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
         (self.root / "mock-secret").write_bytes(secrets.token_bytes(32))
         env = patch.dict(os.environ, {
+            "DELIVERY_ARCHIVES_ONLY": "0",
             "WAFFO_MODE": "test", "WAFFO_STORE_ID": "STO_fixture", "WAFFO_MERCHANT_ID": "MER_fixture",
             "WAFFO_TEST_PRODUCTS": str(self.root / "mock-products"),
             "SHOP_ORIGIN": SHOP, "DELIVERY_ORIGIN": SERVICE,
@@ -82,8 +83,8 @@ class Flow(unittest.TestCase):
         return Mock(status_code=200, **{"json.return_value": {"data": {
             "sessionId": session, "checkoutUrl": url}}})
 
-    def start(self, sku="01"):
-        offer = OFFERS[sku]
+    def start(self, sku="01", offer=None):
+        offer = offer or OFFERS[sku]
         response = self.client.post(SERVICE + "/buy/" + sku, headers={"Origin": SHOP})
         self.assertEqual(response.status_code, 303)
         self.assertIn("HttpOnly", response.headers["Set-Cookie"])

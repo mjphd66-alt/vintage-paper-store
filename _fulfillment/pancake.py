@@ -36,12 +36,14 @@ class Pancake:
                 and self.key.key_size >= 2048 and self.verifier.key_size >= 2048):
             raise ValueError("Expected RSA keys")
 
-    def start(self, product, reference, success_url):
+    def start(self, product, reference, success_url, *, revision=None):
         payload = {
             "productId": product, "currency": "USD", "allowPromotionCodes": False,
             "orderMerchantExternalId": reference, "metadata": {"catalogProduct": product},
             "successUrl": success_url, "expiresInSeconds": SESSION_LIFETIME,
         }
+        if revision is not None:
+            payload["metadata"]["archiveRevision"] = revision
         raw = json.dumps(payload, separators=(",", ":")).encode()
         stamp = str(int(time.time()))
         digest = base64.b64encode(hashlib.sha256(raw).digest()).decode()

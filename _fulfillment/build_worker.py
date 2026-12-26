@@ -10,12 +10,14 @@ from .pancake import unique_fields
 SOURCE = Path(__file__).with_name("worker")
 
 
-def build(destination, release, *, sandbox_products=None, bundle=False):
+def build(destination, release, *, sandbox_products=None, bundle=False, archives_only=False):
     destination = Path(destination).resolve()
     if destination.is_relative_to(ROOT):
         raise ValueError("Select an empty build location outside the checkout")
     packs = set(OFFERS["bundle"].files)
-    if not isinstance(release, dict) or not release or not set(release) <= packs:
+    if archives_only and (release or bundle):
+        raise ValueError("Archive-only builds cannot select PDFs")
+    if not isinstance(release, dict) or (not release and not archives_only) or not set(release) <= packs:
         raise ValueError("List each approved single pack and its SHA-256 digest")
     if not all(isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h) for h in release.values()):
         raise ValueError("Expected lowercase SHA-256 digests")
@@ -45,6 +47,7 @@ def build(destination, release, *, sandbox_products=None, bundle=False):
     destination.mkdir(exist_ok=False)
     (destination / "index.mjs").write_text(prelude + source, encoding="utf-8")
     schema = (SOURCE / "schema.sql").read_text(encoding="utf-8")
+    schema += "\n--> statement-breakpoint\n" + (SOURCE.parent / "archives.sql").read_text(encoding="utf-8")
     reviews = (SOURCE.parent / "reviews.sql").read_text(encoding="utf-8")
     (destination / "schema.sql").write_text(schema + "\n--> statement-breakpoint\n" + reviews, encoding="utf-8")
 
@@ -56,7 +59,9 @@ def load(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output")
-    parser.add_argument("--approved", required=True, help="JSON file mapping approved pack numbers to SHA-256")
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--archives-only", action="store_true", help="Omit the PDF catalog")
+    selection.add_argument("--approved", help="JSON file mapping approved pack numbers to SHA-256")
     parser.add_argument("--sandbox-products", help="Separate JSON map of sandbox product IDs")
     parser.add_argument("--bundle", action="store_true")
     args = parser.parse_args()
@@ -65,5 +70,5 @@ if __name__ == "__main__":
         test = load(args.sandbox_products)
         if not isinstance(test, dict):
             parser.error("Sandbox product mapping must be a JSON object")
-    build(args.output, load(args.approved),
-          sandbox_products=test, bundle=args.bundle)
+    build(args.output, {} if args.archives_only else load(args.approved),
+          sandbox_products=test, bundle=args.bundle, archives_only=args.archives_only)

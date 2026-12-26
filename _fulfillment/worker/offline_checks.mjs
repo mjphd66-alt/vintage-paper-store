@@ -12,6 +12,18 @@ const cases = JSON.parse(readFileSync(new URL("../payment_cases.json", import.me
 let db = new DatabaseSync(join(folder, "offline.db"))
 db.exec(readFileSync(join(folder, "schema.sql"), "utf8"))
 const statements = {
+  async batch(steps) {
+    db.exec("BEGIN")
+    try {
+      const results = []
+      for (const step of steps) results.push(await step.run())
+      db.exec("COMMIT")
+      return results
+    } catch (error) {
+      db.exec("ROLLBACK")
+      throw error
+    }
+  },
   prepare(sql) {
     const stmt = db.prepare(sql)
     return { bind: (...values) => ({
@@ -43,7 +55,7 @@ const env = {
   WAFFO_PRIVATE_KEY: b64(await crypto.subtle.exportKey("pkcs8", merchant.privateKey)),
   TICKET_SECRET: b64(crypto.getRandomValues(new Uint8Array(32)))
 }
-let phase = "test", attempts = 0, clock = Date.now()
+let onSession, lastMetadata, phase = "test", attempts = 0, clock = Date.now()
 Date.now = () => clock
 globalThis.fetch = async (url, params) => {
   assert.equal(url, "https://api.waffo.ai/v1/actions/checkout/create-session")
@@ -53,6 +65,8 @@ globalThis.fetch = async (url, params) => {
   const text = ["POST", new URL(url).pathname, headers["X-Timestamp"], rawHash].join("\n")
   assert(await crypto.subtle.verify(type, merchant.publicKey, Buffer.from(headers["X-Signature"], "base64"), input.encode(text)))
   const record = JSON.parse(body)
+  lastMetadata = record.metadata
+  onSession?.()
   assert.equal(record.successUrl, origin + "/receipt/" + record.orderMerchantExternalId)
   assert.equal(record.metadata.catalogProduct, record.productId)
   assert.equal(record.currency, "USD")
@@ -70,8 +84,8 @@ function request(path, cookie = "", body, settings = env) {
 function buy(sku, cookie = "", body = "", settings) {
   return request("/buy/" + sku, cookie, body, settings)
 }
-async function start(sku = "05") {
-  const res = await buy(sku)
+async function start(sku = "05", expected = "PROD_sample" + sku, buyer = "") {
+  const res = await buy(sku, buyer)
   assert.equal(res.status, 303)
   const cookies = res.headers.get("Set-Cookie")
   assert.match(cookies, /Secure; HttpOnly; SameSite=Lax/)
@@ -79,14 +93,14 @@ async function start(sku = "05") {
   const row = db.prepare("SELECT * FROM receipts ORDER BY rowid DESC LIMIT 1").get()
   assert.equal(res.headers.get("Location"), row.resume_url)
   assert.equal(row.sku, sku)
-  assert.equal(row.product, "PROD_sample" + sku)
+  assert.equal(row.product, expected)
   const orderId = "ORD_sample" + attempts, paymentId = "PAY_sample" + attempts
   const event = { mode: "test", storeId: env.WAFFO_STORE_ID, storeName: "Sample", timestamp: "2026-01-01T00:00:00.000Z" }
   const checkout = { ...event, id: row.session, eventType: "checkout.completed", eventId: row.session,
     data: { orderId, sessionId: row.session, status: "completed" } }
   const paid = { ...event, id: paymentId, eventType: "order.completed", eventId: paymentId, data: {
     orderId, paymentId, currency: "USD", paymentStatus: "succeeded", orderStatus: "completed",
-    orderMetadata: { catalogProduct: row.product }, orderMerchantExternalId: row.ref,
+    orderMetadata: lastMetadata, orderMerchantExternalId: row.ref,
     productName: row.title, productMetadata: { series: "sample" },
     paymentDate: "2026-01-01", paymentTimestamp: "2026-01-01T00:00:00.000Z",
     chargedAmount: row.usd, listPrice: { subtotal: row.usd, taxAmount: "0", total: row.usd,
@@ -315,7 +329,8 @@ const incomplete = await start()
 await send(incomplete.paid)
 const saved = db
 db = new DatabaseSync(":memory:")
-db.exec(fullSchema.slice(0, -migration.length))
+const archives = readFileSync(new URL("../archives.sql", import.meta.url), "utf8")
+db.exec(readFileSync(new URL("schema.sql", import.meta.url), "utf8"))
 const previous = saved.prepare("SELECT * FROM receipts WHERE ref=?").get(existing.row.ref)
 const columns = Object.keys(previous)
 db.prepare("INSERT INTO receipts VALUES (" + columns.map(() => "?").join(",") + ")").run(...Object.values(previous))
@@ -323,6 +338,9 @@ const oldPending = saved.prepare("SELECT * FROM receipts WHERE ref=?").get(incom
 db.prepare("INSERT INTO receipts VALUES (" + columns.map(() => "?").join(",") + ")").run(...Object.values(oldPending))
 db.exec(migration)
 db.exec(migration)
+db.exec(archives)
+db.exec(archives)
+assert.equal(db.prepare("SELECT count(*) AS n FROM archive_pins").get().n, 0)
 assert(!(await (await existing.receipt()).text()).includes("Paid $"))
 assert.equal(await send(incomplete.checkout), 200)
 assert.match(await (await incomplete.receipt()).text(), /Payment needs review/)
@@ -332,5 +350,139 @@ assert.equal((await tickets(incomplete)).length, 1)
 assert.equal(await (await existing.file(active)).text(), "%PDF-sample-05")
 assert.equal(db.prepare("SELECT granted FROM receipts WHERE ref=?").get(existing.row.ref).granted, previous.granted)
 saved.close()
+db.close()
+
+// A standalone build uses the same handler without a PDF catalog.
+const standalone = join(folder, "..", "standalone")
+const archiveURL = pathToFileURL(join(standalone, "index.mjs"))
+worker = (await import(archiveURL)).default
+const ledger = join(standalone, "ledger.db")
+db = new DatabaseSync(ledger)
+db.exec(readFileSync(join(standalone, "schema.sql"), "utf8"))
+clock = new Date().getTime()
+const sku = "arc-orchard", initialAttempts = attempts
+assert.equal((await buy(sku)).status, 404)
+assert.equal((await buy("bundle")).status, 404)
+async function publish(revision, product, offer = sku) {
+  const bytes = readFileSync(join(standalone, revision + ".zip"))
+  const hash = await crypto.subtle.digest("SHA-256", bytes)
+  const digest = Buffer.from(hash).toString("hex")
+  db.prepare("INSERT INTO archive_releases(store,mode,sku,revision,product,title,usd,sha256,byte_count,filename) " +
+    "VALUES(?,?,?,?,?,?,?,?,?,?)").run(env.WAFFO_STORE_ID, "test", offer, revision, product,
+    "Example orchard notes", "4.25", digest, bytes.length, revision + ".zip")
+  return { key: digest + ".zip", item: { size: bytes.length, body: bytes, checksums: { sha256: hash } } }
+}
+function state(revision, value) {
+  db.prepare("UPDATE archive_releases SET state=? WHERE revision=?").run(value, revision)
+}
+async function verifyZip(response, expected, revision) {
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get("Content-Type"), "application/zip")
+  assert.equal(response.headers.get("Content-Disposition"), 'attachment; filename="' + revision + '.zip"')
+  assert.match(response.headers.get("Cache-Control"), /no-store/)
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), expected.item.body)
+}
+const alpha = await publish("alpha", "PROD_fictionalA")
+assert.equal((await buy(sku)).status, 404)
+state("alpha", "listed")
+assert.equal((await buy(sku)).status, 503)
+files.set(alpha.key, alpha.item)
+assert.equal(attempts, initialAttempts)
+onSession = () => state("alpha", "retained")
+const staleOffer = await buy(sku)
+assert.equal(staleOffer.status, 503)
+assert.equal(staleOffer.headers.get("Location"), null)
+assert.equal(db.prepare("SELECT count(*) AS n FROM receipts").get().n, 0)
+assert.equal(db.prepare("SELECT count(*) AS n FROM archive_pins").get().n, 0)
+onSession = null
+state("alpha", "listed")
+const original = await start(sku, "PROD_fictionalA")
+const data = original.paid.data
+assert.equal(data.orderMetadata.archiveRevision, "alpha")
+assert.equal(await send(original.checkout), 200)
+for (const change of [
+  { orderMetadata: { catalogProduct: original.row.product } },
+  { orderMetadata: { ...data.orderMetadata, catalogProduct: "PROD_fictionalB" } },
+  { orderMetadata: { ...data.orderMetadata, archiveRevision: "beta" } },
+  { currency: "EUR" }, { chargedAmount: "0.00" }, { listPrice: { ...data.listPrice, taxRate: 10 } }
+]) {
+  assert.equal(await send({ ...original.paid, data: { ...data, ...change } }), 202)
+  assert.equal((await original.receipt()).status, 202)
+  assert.equal((await original.file("pending")).status, 403)
+}
+Object.assign(data, { chargedAmount: "4.68", listPrice: {
+  subtotal: "4.25", taxAmount: "0.43", taxRate: 10, total: "4.68" } })
+assert.equal(await send(original.paid), 200)
+const [oldButton] = await tickets(original)
+db.close()
+db = new DatabaseSync(ledger)
+worker = (await import(archiveURL.href + "?reloaded")).default
+assert.equal(await send(original.paid), 200)
+assert.equal(await send(original.checkout), 200)
+assert.equal((await buy(sku, original.cookie)).headers.get("Location"), "/receipt/" + original.row.ref)
+assert.equal(attempts, initialAttempts + 2)
+assert.match(await (await original.receipt()).text(), /Paid \$4.68 USD/)
+assert.equal((await original.file(oldButton, "")).status, 404)
+const wrong = Buffer.from(alpha.item.body)
+wrong[12] ^= 1
+files.set(alpha.key, { ...alpha.item, body: wrong })
+assert.equal((await original.file(oldButton)).status, 503)
+assert.equal((await original.receipt()).status, 503)
+files.set(alpha.key, alpha.item)
+const beta = await publish("beta", "PROD_fictionalB")
+files.set(beta.key, beta.item)
+assert.throws(() => state("beta", "listed"))
+state("alpha", "retained")
+state("beta", "listed")
+await verifyZip(await original.file(oldButton), alpha, "alpha")
+assert.equal((await buy(sku, original.cookie)).headers.get("Location"), "/receipt/" + original.row.ref)
+async function updated() {
+  const next = await start(sku, "PROD_fictionalB")
+  assert.equal(next.paid.data.orderMetadata.archiveRevision, "beta")
+  assert.equal(await send(next.paid), 200)
+  assert.equal((await next.receipt()).status, 202)
+  assert.equal(await send(next.checkout), 200)
+  return next
+}
+const next = await updated()
+assert.equal((await next.file(oldButton)).status, 403)
+const [newButton] = await tickets(next)
+for (let n = 0; n < 2; ++n) await verifyZip(await next.file(newButton), beta, "beta")
+assert.equal(db.prepare("SELECT count(*) AS n FROM file_responses").get().n, 2)
+state("alpha", "revoked")
+assert.equal(await send(original.paid), 200)
+assert.equal((await original.file(oldButton)).status, 410)
+assert.equal((await original.receipt()).status, 410)
+await verifyZip(await next.file(newButton), beta, "beta")
+// Even a matching browser, display name and price cannot swap two products.
+const river = await publish("gamma", "PROD_fictionalC", "arc-river")
+files.set(river.key, river.item)
+state("gamma", "listed")
+const separate = await start("arc-river", "PROD_fictionalC", next.cookie)
+assert.equal(await send(separate.checkout), 200)
+assert.equal(await send(separate.paid), 200)
+assert.equal((await separate.file(newButton)).status, 403)
+const [separateButton] = await tickets(separate)
+await verifyZip(await separate.file(separateButton), river, "gamma")
+db.prepare("UPDATE settlement_evidence SET charged_cents=0 WHERE ref=?").run(separate.row.ref)
+assert.equal((await separate.receipt()).status, 410)
+assert.equal((await separate.file(separateButton)).status, 410)
+const refunded = await updated()
+const [beforeRefund] = await tickets(refunded)
+const duringRead = { ...env, BUCKET: { async get(key) {
+  assert.equal(await send(refunded.reversal), 200)
+  return files.get(key)
+} } }
+assert.equal((await refunded.file(beforeRefund, refunded.cookie, duringRead)).status, 410)
+assert.equal(await send(refunded.paid), 200)
+assert.equal((await refunded.file(beforeRefund)).status, 404)
+const detached = await updated()
+const [beforeRemoval] = await tickets(detached)
+db.prepare("DELETE FROM archive_pins WHERE ref=?").run(detached.row.ref)
+assert.equal((await detached.receipt()).status, 410)
+assert.equal((await detached.file(beforeRemoval)).status, 410)
+clock += 601000
+assert.equal((await next.file(newButton)).status, 410)
+await verifyZip(await next.file((await tickets(next))[0]), beta, "beta")
 db.close()
 console.log("Worker checks passed")

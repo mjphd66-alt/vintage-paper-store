@@ -1,7 +1,7 @@
 """Read one private, frozen SQLite copy. No service, network or merchant client."""
 from collections import Counter, defaultdict
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import escape
@@ -63,6 +63,37 @@ def inspect_copy(path, now):
         db.execute("PRAGMA temp_store=MEMORY")
         db.row_factory = sqlite3.Row
         return collect(db, now)
+
+
+def archive_states(db, tables, worker, store, mode):
+    # The snapshot can show withdrawal. It cannot prove live file or ticket availability.
+    if mode == "unknown" or not {"archive_pins", "archive_releases"} <= tables:
+        return {}
+    source = "receipts" if worker else "sales"
+    try:
+        rows = db.execute(f"""SELECT s.ref, a.state FROM {source} s
+            JOIN archive_pins p ON p.ref=s.ref
+            JOIN archive_releases a ON a.product=s.product AND a.sku=s.sku AND a.usd=s.usd
+              AND a.title=s.title AND p.revision=a.revision AND p.sha256=a.sha256
+              AND p.byte_count=a.byte_count AND p.filename=a.filename
+            WHERE a.store=? AND a.mode=?""", (store, mode))
+        return {r["ref"]: r["state"] for r in rows}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def availability(entry, state):
+    if entry.key == "hold":
+        return entry
+    if state == "revoked":
+        return replace(entry, key="withdrawn", title="版本已撤回", priority=0, matched=False,
+                       evidence="副本记录停发。" + entry.evidence,
+                       action="保留原单核查，勿改发新版或要求重付。")
+    if state not in ("listed", "retained"):
+        return replace(entry, key="mapping", title="版本映射待核", priority=0, matched=False,
+                       evidence="无法确认原版本与当前映射一致。" + entry.evidence,
+                       action="请核对原授权及版本状态。暂不能确认取件。")
+    return replace(entry, evidence=entry.evidence + " 副本映射相符，实时取件能力待核。")
 
 
 def collect(db, now):
@@ -138,6 +169,7 @@ def collect(db, now):
             key = ("order", order)
         pending[key or ("order", order)].append(r)
 
+    states = archive_states(db, tables, worker, store, mode)
     entries = []
     for s in sales:
         ref = s["ref"]
@@ -150,8 +182,11 @@ def collect(db, now):
                     or payments[s["payment"]] > 1 or len(proof[ref]) > 1)
         checked = s["checked"] == 1 if worker else bool(s["checkout_order"])
         paid = s["order_id"] if worker else s["paid_order"]
-        entries.append(classify(s, checked, paid, conflict, bool(linked & blocked), issues,
-                                proof[ref], signals[ref], complete, now))
+        entry = classify(s, checked, paid, conflict, bool(linked & blocked), issues,
+                         proof[ref], signals[ref], complete, now)
+        if isinstance(s["sku"], str) and s["sku"].startswith("arc-"):
+            entry = availability(entry, states.get(ref))
+        entries.append(entry)
 
     for ref in proof:
         if ref not in refs:
@@ -217,7 +252,7 @@ def classify(s, checked, paid, conflict, blocked, issues, proof, signals, comple
         if type(tax) is not int or tax < 0 or type(gross) is not int or gross != price + tax:
             return Entry(code, "amount", "金额复算不符", "原价加税与实扣无法核平。",
                          "查原始币种、税额和实际付款，先保留待核。")
-    valid_sku = isinstance(s["sku"], str) and re.fullmatch("bundle|[0-9]{2}", s["sku"])
+    valid_sku = isinstance(s["sku"], str) and re.fullmatch("bundle|[0-9]{2}|arc-[a-z][a-z0-9-]{0,39}", s["sku"])
     valid_creation = valid_time(created) and created <= now
     valid_grant = (grant is None or (valid_time(grant) and valid_creation and created <= grant <= now
                                     and checked and bound))
@@ -236,8 +271,8 @@ def classify(s, checked, paid, conflict, blocked, issues, proof, signals, comple
                      "若买家反映已扣款，立即查原单。窗口重开不算新成交。", 2)
 
     first = min((t for pack, t in signals.items()
-                 if isinstance(pack, str) and re.fullmatch("[0-9]{2}", pack)
-                 and (s["sku"] == "bundle" or pack == s["sku"]) and valid_time(t)
+                 if isinstance(pack, str) and valid_time(t)
+                 and (re.fullmatch("[0-9]{2}", pack) if s["sku"] == "bundle" else pack == s["sku"])
                  and grant <= t <= now and t < grant + 86400), default=None)
     prefix = "两条通知同单，原价加税与实扣相符。"
     if first:
@@ -249,7 +284,7 @@ def classify(s, checked, paid, conflict, blocked, issues, proof, signals, comple
                  "已确认，取件窗口已过" if expired else "已确认，未见文件响应",
                  prefix + "授权于 " + stamp(grant) + "。未记录响应也可能是漏记。",
                  "按原单复核权益和退款状态，走原售后流程。不要让买家重购。" if expired else
-                 "在 " + stamp(deadline) + " 前优先核查。原浏览器可查看「我的下载」，按钮过期可刷新。",
+                 "在 " + stamp(deadline) + " 前优先核查。请核对原凭据和实时文件状态，勿要求重付。",
                  0 if expired else 1, True)
 
 STYLE = """
@@ -316,6 +351,7 @@ def render(result, now, *, demo=False):
 <small>本机只读 · 生成于 {stamp(now)}（北京时间） · 副本时点须另核，页面不会自动更新</small>
 </header><div class="stats">{stats}</div>
 <aside><p><b>先查异常，再看取件。</b> 202 表示待核已接收，请主动复核。若买家说已付款，先查原单，勿要求重付。</p>
+<p>本页只核对副本。无法验证实时授权、浏览器凭据、文件或按钮是否有效。旧收据没有版本映射时须另核。</p>
 <p>短码仅供定位，不能取件或证明付款。文件响应不证明买家已保存或打开。无记录也不能断定未取得。</p>
 {warning}</aside>
 {''.join(groups)}
