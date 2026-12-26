@@ -1,289 +1,303 @@
-# -*- coding: utf-8 -*-
-"""Generate a static marketing site for Waffo KYB review."""
-import os, csv, shutil
+"""Generate the storefront from public listing data. Run with Python 3.10+.
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.abspath(os.path.join(BASE, "..", "2026-12-21"))
-ASSETS = os.path.join(BASE, "assets")
-os.makedirs(ASSETS, exist_ok=True)
+Artwork, policies and fulfillment files are maintained separately.
+"""
+import json
+from dataclasses import dataclass
+from decimal import Decimal
+from html import escape
+from pathlib import Path
+from urllib.parse import quote
 
-EMAIL = "mjphd66@gmail.com"
+ROOT = Path(__file__).resolve().parent
+SITE = "https://mjphd66-alt.github.io/vintage-paper-store/"
+STORE = "https://pancake.waffo.ai/store/supper-swap-qcnykv9e/product/"
+BUNDLE_ID = "PROD_1TjXbAaYLJnZJzEuzVaeWk"
+BUNDLE_PRICE = Decimal("24.90")
 
-rows = []
-with open(os.path.join(SRC, "Payhip上架填写表.csv"), encoding="utf-8-sig") as f:
-    for r in csv.DictReader(f):
-        if r["序号"] == "00":
-            continue
-        rows.append(r)
 
-# Permanent Waffo product purchase links (never expire; API checkout sessions expire in 24h).
-# Buyer opens the product link -> Waffo creates a fresh checkout session server-side.
-STORE_SLUG = "supper-swap-qcnykv9e"
-PRODUCT_IDS = {
-    "01": "PROD_6A4RhD9L4DAlG6A3bDNCXK",
-    "02": "PROD_43lJ9Dbp0gfvv3CwnDsnbD",
-    "03": "PROD_3tlct2F8mjDk33POdS0XM2",
-    "04": "PROD_1hkt4g0S3ViFEL2FNYUwdF",
-    "05": "PROD_2FIvcGpsZLj5E0mdmoSPEU",
-    "06": "PROD_4GQbPNB3hCYbE6WdhNcNWb",
-    "07": "PROD_0bpuB9MH0vTePH3bZomI1A",
-    "08": "PROD_2qVs60t4TEO8gVpPt282xG",
-    "09": "PROD_0S5IwGau5fNXlmmzVdyrRS",
-}
-SITE_BASE = "https://mjphd66-alt.github.io/vintage-paper-store"
-checkout = {
-    num: "https://pancake.waffo.ai/store/%s/product/%s?success_url=%s/download/%s.html"
-    % (STORE_SLUG, pid, SITE_BASE, num)
-    for num, pid in PRODUCT_IDS.items()
-}
+@dataclass(frozen=True)
+class Pack:
+    number: str
+    product_id: str
+    name: str
+    price: Decimal
+    sheets: int
+    contents: str
 
-cover_map = {str(i).zfill(2): "%02d_首图_场景.png" % i for i in range(1, 10)}
-img_dir = os.path.join(SRC, "产品PDF", "Etsy首图成品")
-for num, fn in cover_map.items():
-    src = os.path.join(img_dir, fn)
-    if os.path.exists(src):
-        shutil.copy(src, os.path.join(ASSETS, "product_%s.png" % num))
+    @property
+    def pages(self):
+        # Each file starts with a cover and a printing guide.
+        return self.sheets + 2
 
-hero = os.path.join(SRC, "产品PDF", "首图场景", "scene_botanical.png")
-if os.path.exists(hero):
-    from PIL import Image
-    im = Image.open(hero).convert("RGB")
-    im.thumbnail((1000, 1000))
-    im.save(os.path.join(ASSETS, "hero.jpg"), quality=82)
 
-def esc(s):
-    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+PACKS = (
+    Pack("01", "PROD_6A4RhD9L4DAlG6A3bDNCXK", "Botanical Apothecary Labels", Decimal("4.80"), 7,
+         "Bottle labels, herbarium cards, round seals, ingredient tags, recipe cards, strips and tickets."),
+    Pack("02", "PROD_43lJ9Dbp0gfvv3CwnDsnbD", "Retro Travel Ephemera", Decimal("5.40"), 6,
+         "Boarding passes, railway tickets, luggage tags, passport stamps, postcards and ticket strips."),
+    Pack("03", "PROD_3tlct2F8mjDk33POdS0XM2", "Celestial Alchemy Kit", Decimal("6.20"), 6,
+         "Alchemy circles, moon phases, zodiac cards, a star chart, apothecary labels and decorative strips."),
+    Pack("04", "PROD_1hkt4g0S3ViFEL2FNYUwdF", "Victorian Correspondence", Decimal("5.60"), 6,
+         "Letter sheets, envelopes, wax seals, address labels, postmarks, monograms and handwritten strips."),
+    Pack("05", "PROD_2FIvcGpsZLj5E0mdmoSPEU", "Butterfly & Insect Specimens", Decimal("5.60"), 7,
+         "Butterfly and insect cards, collection labels, wing patterns, collector tags, strips and tickets."),
+    Pack("06", "PROD_4GQbPNB3hCYbE6WdhNcNWb", "Antique Maps & Nautical Charts", Decimal("5.40"), 6,
+         "Map fragments, compass roses, chart tiles, port labels, voyage strips and mini chart tickets."),
+    Pack("07", "PROD_0bpuB9MH0vTePH3bZomI1A", "Vintage Advertising Labels", Decimal("4.80"), 6,
+         "Grocery labels, advertisement cards, quality seals, product tags, advert strips and vintage coupons."),
+    Pack("08", "PROD_2qVs60t4TEO8gVpPt282xG", "Victorian Seed Packets", Decimal("5.60"), 6,
+         "Seed packet fronts, sowing notes, plant labels, garden tags, note cards and botanical strips."),
+    Pack("09", "PROD_0S5IwGau5fNXlmmzVdyrRS", "Vintage Sheet Music", Decimal("5.20"), 6,
+         "Sheet music pages, music note cards, concert tickets, composer labels, lyric strips and mini tickets."),
+)
+TOTAL = sum(pack.price for pack in PACKS)
+SHEETS = sum(pack.sheets for pack in PACKS)
+PAGES = sum(pack.pages for pack in PACKS)
+SAVING = TOTAL - BUNDLE_PRICE
+SAMPLE_PACK = next(pack for pack in PACKS if pack.number == "05")
 
-def short_name(title):
-    return title.split(",")[0].strip()
 
-def price_of(r):
-    return r["Price (USD)"].replace("USD", "").replace("$", "").strip()
+def checkout(pack=None):
+    product = pack.product_id if pack else BUNDLE_ID
+    key = pack.number if pack else "bundle"
+    success = quote(f"{SITE}download/{key}.html", safe="")
+    return f"{STORE}{product}?success_url={success}"
 
-cards = []
-for r in rows:
-    num = r["序号"]
-    name = short_name(r["Title"])
-    desc = esc(r["Description"])[:260]
-    price = price_of(r)
-    img = "assets/product_%s.png" % num
-    has_img = os.path.exists(os.path.join(BASE, img))
-    img_tag = '<img src="%s" alt="%s" loading="lazy">' % (img, esc(name)) if has_img else ""
-    cards.append("""
-    <article class="card">
-      <div class="thumb">__IMG__</div>
-      <div class="card-body">
-        <h3>__NAME__</h3>
-        <p>__DESC__</p>
-        <div class="meta"><span class="price">$__PRICE__</span><span class="onetime">One-time purchase</span></div>
-        <ul class="includes">
-          <li>Instant PDF download (US Letter, 300 DPI)</li>
-          <li>Print at home, cut &amp; layer into journals</li>
-          <li>Personal use, unlimited prints</li>
-        </ul>
-        <a class="buy" href="__BUY__" target="_blank" rel="noopener">Get this pack →</a>
-      </div>
-    </article>""".replace("__IMG__", img_tag).replace("__NAME__", '<a href="p/%s.html" style="color:inherit;text-decoration:none">%s</a>' % (num, esc(name))).replace("__DESC__", desc).replace("__PRICE__", esc(price)).replace("__BUY__", checkout.get(num, "#shop")))
 
-products_html = "\n".join(cards)
-
-INDEX_TPL = """<!doctype html>
+def page(title, description, content, *, path="", image="hero.jpg", schema=None):
+    base = "../" if path.startswith("p/") else ""
+    home = base + "index.html" if path else ""
+    title = escape(title) + " | Vintage Paper Co."
+    description = escape(description)
+    kind = "product" if schema else "website"
+    structured = ""
+    if schema:
+        data = json.dumps(schema, ensure_ascii=False, indent=2)
+        structured = f'<script type="application/ld+json">\n{data}\n</script>'
+    return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vintage Paper Co. — Printable Ephemera for Junk Journals</title>
-<meta name="description" content="Printable vintage ephemera and junk journal supplies. Instant PDF downloads for collage, scrapbooking, and creative journaling.">
-<link rel="canonical" href="https://mjphd66-alt.github.io/vintage-paper-store/">
-<link rel="sitemap" type="application/xml" href="sitemap.xml">
+<title>{title}</title>
+<meta name="description" content="{description}">
+<link rel="canonical" href="{SITE}{path}">
+<link rel="sitemap" type="application/xml" href="{base}sitemap.xml">
 <meta property="og:site_name" content="Vintage Paper Co.">
-<meta property="og:type" content="website">
-<meta property="og:url" content="https://mjphd66-alt.github.io/vintage-paper-store/">
-<meta property="og:title" content="Vintage Paper Co. — Printable Ephemera for Junk Journals">
-<meta property="og:description" content="Nine instant-download vintage printables for junk journals, scrapbooks and collage. One-time purchase, US Letter 300 DPI.">
-<meta property="og:image" content="https://mjphd66-alt.github.io/vintage-paper-store/assets/hero.jpg">
+<meta property="og:type" content="{kind}">
+<meta property="og:url" content="{SITE}{path}">
+<meta property="og:title" content="{title}">
+<meta property="og:description" content="{description}">
+<meta property="og:image" content="{SITE}assets/{image}">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="https://mjphd66-alt.github.io/vintage-paper-store/assets/hero.jpg">
-<style>
-:root{--ink:#2b2622;--cream:#f6f0e4;--sepia:#8a6f4e;--sage:#7c8b6f;--line:#ddd2bd;--bg:#fffdf8}
-*{box-sizing:border-box}body{margin:0;font-family:Georgia,'Times New Roman',serif;color:var(--ink);background:var(--bg);line-height:1.65}
-header{background:var(--ink);color:var(--cream);padding:18px 6vw;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
-header .logo{font-size:22px;letter-spacing:1px}header nav a{color:var(--cream);text-decoration:none;margin-left:20px;font-size:14px}
-header nav a:hover{text-decoration:underline}
-.hero{background:var(--cream);padding:70px 6vw;display:flex;gap:50px;align-items:center;flex-wrap:wrap}
-.hero-text{flex:1 1 360px}.hero-text h1{font-size:44px;line-height:1.15;margin:0 0 18px}
-.hero-text p{font-size:18px;color:#5a5348;max-width:520px}
-.hero-img{flex:1 1 320px;max-width:420px}.hero-img img{width:100%;border-radius:6px;box-shadow:0 12px 30px rgba(0,0,0,.15)}
-.cta{display:inline-block;background:var(--sepia);color:#fff;padding:13px 28px;border-radius:4px;text-decoration:none;margin-top:18px;font-size:16px}
-.cta:hover{background:#6f583c}
-.cta.alt{background:transparent;color:var(--sepia);border:1px solid var(--sepia);margin-left:10px}
-.cta.alt:hover{background:var(--cream)}
-section{padding:60px 6vw}section.alt{background:var(--cream)}
-h2{font-size:32px;border-bottom:2px solid var(--line);padding-bottom:12px;margin-top:0}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:26px}
-.card{background:#fff;border:1px solid var(--line);border-radius:8px;overflow:hidden;display:flex;flex-direction:column}
-.thumb{height:210px;background:#efe7d6;overflow:hidden}.thumb img{width:100%;height:100%;object-fit:cover}
-.card-body{padding:20px;display:flex;flex-direction:column;flex:1}
-.card h3{font-size:19px;margin:0 0 10px}.card p{font-size:14px;color:#5a5348;flex:1}
-.meta{display:flex;justify-content:space-between;align-items:center;margin:12px 0}
-.price{font-size:24px;color:var(--sepia);font-weight:bold}.onetime{font-size:12px;color:var(--sage);text-transform:uppercase;letter-spacing:.5px}
-.includes{margin:0;padding-left:18px;font-size:13px;color:#6b6357}.includes li{margin:3px 0}
-.buy{display:block;text-align:center;background:var(--sepia);color:#fff;text-decoration:none;padding:11px;border-radius:4px;margin-top:16px;font-size:15px}
-.buy:hover{background:#6f583c}
-.how{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:24px;margin-top:20px}
-.how div{text-align:center;padding:20px}.how .n{font-size:34px;color:var(--sepia)}
-footer{background:var(--ink);color:var(--cream);padding:40px 6vw;text-align:center;font-size:14px}
-footer a{color:var(--cream);margin:0 12px}footer .em{margin-top:12px}
-@media(max-width:640px){.hero-text h1{font-size:32px}section{padding:40px 6vw}}
-</style>
+<meta name="twitter:image" content="{SITE}assets/{image}">
+<link rel="stylesheet" href="{base}store.css">
+{structured}
 </head>
 <body>
-<header>
-  <div class="logo">Vintage Paper Co.</div>
-  <nav><a href="#shop">Shop</a><a href="#how">How it works</a><a href="terms.html">Terms</a><a href="privacy.html">Privacy</a><a href="mailto:__EMAIL__">Contact</a></nav>
+<a class="skip" href="#main">Skip to content</a>
+<header class="wrap">
+  <a class="brand" href="{base}index.html"><span aria-hidden="true">❦</span> Vintage Paper Co.</a>
+  <nav aria-label="Store">
+    <a href="{home}#shop">Shop packs</a>
+    <a href="{home}#bundle">All nine</a>
+    <a class="sample-link" href="{base}download-00.html">Free sample</a>
+  </nav>
 </header>
-
-<div class="hero">
-  <div class="hero-text">
-    <h1>Vintage ephemera for the art of junk journaling.</h1>
-    <p>Printable label packs, ticket stubs, specimen cards and decorative paper for junk journals, scrapbooks, collage and slow crafting. Designed in warm sepia, sage and indigo palettes. Download instantly and print at home.</p>
-    <a class="cta" href="#shop">Browse the collection</a>
-    <a class="cta alt" href="download-00.html">Get a free sample</a>
-  </div>
-  <div class="hero-img"><img src="assets/hero.jpg" alt="Vintage botanical apothecary printables laid out on a desk"></div>
-</div>
-
-<section id="bundle" style="background:#efe6d4;border-bottom:2px solid var(--sepia)">
-  <div style="display:flex;gap:36px;align-items:center;flex-wrap:wrap;max-width:1100px;margin:0 auto">
-    <div style="flex:1 1 260px"><img src="assets/hero.jpg" alt="Complete vintage printables collection" style="width:100%;max-width:360px;border-radius:8px;box-shadow:0 10px 24px rgba(0,0,0,.12)"></div>
-    <div style="flex:1 1 340px">
-      <div style="display:inline-block;background:var(--sepia);color:#fff;padding:5px 14px;border-radius:20px;font-size:12px;letter-spacing:1px;text-transform:uppercase">Save 49% · Complete Collection</div>
-      <h2 style="border:0;padding:0;margin:14px 0 10px">All 9 packs, one instant download</h2>
-      <p style="color:#4a443c;font-size:16px">Get every vintage ephemera pack — 79 printable pages in total for junk journals, scrapbooks, collage and slow crafting. Buy separately for $48.60, or take the full collection for <strong>$24.90</strong>.</p>
-      <ul class="includes" style="font-size:14px;margin:14px 0">
-        <li>All 9 printable packs (US Letter, 300 DPI)</li>
-        <li>Instant PDF download — no account or shipping</li>
-        <li>Personal use, unlimited prints</li>
-      </ul>
-      <a class="cta" href="https://pancake.waffo.ai/store/supper-swap-qcnykv9e/product/PROD_1TjXbAaYLJnZJzEuzVaeWk?success_url=https%3A%2F%2Fmjphd66-alt.github.io%2Fvintage-paper-store%2Fdownload%2Fbundle.html" target="_blank" rel="noopener">Get the Complete Collection — $24.90 →</a>
-    </div>
-  </div>
-</section>
-
-<section id="shop">
-  <h2>The Collection</h2>
-  <p style="color:#5a5348;max-width:640px">Every pack is a one-time purchase — a printable PDF delivered instantly after checkout. No subscription, no account required. Print as many copies as you like for personal use.</p>
-  <div class="grid">
-__PRODUCTS__
-  </div>
-</section>
-
-<section id="how" class="alt">
-  <h2>How it works</h2>
-  <div class="how">
-    <div><div class="n">1</div><h3>Choose a pack</h3><p>Pick the printable collection that fits your journal or craft project.</p></div>
-    <div><div class="n">2</div><h3>Download instantly</h3><p>Your PDF is available right after checkout. No shipping, no waiting.</p></div>
-    <div><div class="n">3</div><h3>Print &amp; create</h3><p>Print at full size on US Letter paper, cut out the pieces, and start layering.</p></div>
-  </div>
-</section>
-
+<main id="main">
+{content}
+</main>
 <footer>
-  <div><strong>Vintage Paper Co.</strong> — digital printables for creative people.</div>
-  <div style="margin-top:10px"><a href="terms.html">Terms of Service</a><a href="privacy.html">Privacy Policy</a><a href="#shop">Shop</a></div>
-  <div class="em">Questions? Email <a href="mailto:__EMAIL__" style="margin:0">__EMAIL__</a> — we reply within 1–2 business days.</div>
-  <div style="margin-top:14px;font-size:12px;opacity:.7">All products are digital downloads. No physical item is shipped. &copy; 2026 Vintage Paper Co.</div>
+  <div class="wrap">
+    <span>© 2026 Vintage Paper Co.</span>
+    <nav aria-label="Help">
+      <a href="{home}#how">How it works</a>
+      <a href="{base}terms.html">Terms</a>
+      <a href="{base}privacy.html">Privacy</a>
+      <a href="{base}terms.html#contact">Contact</a>
+    </nav>
+  </div>
 </footer>
 </body>
-</html>"""
-
-index_html = INDEX_TPL.replace("__EMAIL__", EMAIL).replace("__PRODUCTS__", products_html)
-with open(os.path.join(BASE, "index.html"), "w", encoding="utf-8") as f:
-    f.write(index_html)
-
-COMMON_STYLE = """
-<style>
-:root{--ink:#2b2622;--cream:#f6f0e4;--line:#ddd2bd}*{box-sizing:border-box}
-body{margin:0;font-family:Georgia,'Times New Roman',serif;color:var(--ink);background:#fffdf8;line-height:1.7}
-header{background:var(--ink);color:var(--cream);padding:18px 6vw}header a{color:var(--cream);text-decoration:none;font-size:15px}
-main{max-width:820px;margin:0 auto;padding:50px 6vw}h1{font-size:34px;border-bottom:2px solid var(--line);padding-bottom:12px}
-h2{font-size:22px;margin-top:32px}p,li{color:#4a443c;font-size:15px}
-footer{background:var(--ink);color:var(--cream);padding:30px 6vw;text-align:center;font-size:13px}
-footer a{color:var(--cream);margin:0 10px}
-</style>
+</html>
 """
 
-TERMS_TPL = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Terms of Service — Vintage Paper Co.</title>__STYLE__</head><body>
-<header><a href="index.html">&larr; Back to store</a></header>
-<main>
-<h1>Terms of Service</h1>
-<p>Last updated: December 21, 2026</p>
-<p>These Terms of Service govern your use of Vintage Paper Co. ("we", "us") and the digital products sold through this store. By purchasing or downloading a product, you agree to these terms.</p>
 
-<h2>Digital products</h2>
-<p>All items in this store are digital downloads. You receive a PDF file immediately after completing checkout. No physical goods are shipped. Each file is intended for personal, non-commercial use unless a commercial license is explicitly stated on the product page.</p>
+def product(pack):
+    num = pack.number
+    path = f"p/{num}.html"
+    image = f"product_{num}.png"
+    name = escape(pack.name)
+    description = (f"{pack.contents} Print {pack.sheets} artwork sheets from "
+                   f"a US Letter PDF ({pack.pages} pages). Personal use.")
+    schema = {
+        "@context": "https://schema.org", "@type": "Product",
+        "name": pack.name, "description": description,
+        "image": f"{SITE}assets/{image}", "category": "Digital Printable / Junk Journal Ephemera",
+        "brand": {"@type": "Brand", "name": "Vintage Paper Co."},
+        "offers": {
+            "@type": "Offer", "url": SITE + path, "priceCurrency": "USD",
+            "price": str(pack.price), "availability": "https://schema.org/InStock",
+            "itemCondition": "https://schema.org/NewCondition",
+        },
+    }
+    body = f"""  <article class="product wrap">
+    <div class="art">
+      <img src="../assets/product_{num}.webp" width="1024" height="1024"
+           alt="{name} styled on a craft table" fetchpriority="high">
+    </div>
+    <div class="info">
+      <p class="kicker">Printable pack № {num}</p>
+      <h1>{name}</h1>
+      <p class="spec">{pack.pages}-page PDF · {pack.sheets} artwork sheets · US Letter</p>
+      <a class="button buy" href="{checkout(pack)}">Buy this pack · ${pack.price} USD <span aria-hidden="true">→</span></a>
+      <p class="note">Pay once. Waffo lists <strong>Supper Swap</strong> at checkout.</p>
+      <p>{escape(pack.contents)}</p>
+      <p class="note">Digital download for personal use. No physical items are shipped.</p>
+      <div class="links">
+        <a href="../download-00.html">Try a free butterfly sheet</a>
+        <a href="../index.html#bundle">All nine packs · ${BUNDLE_PRICE}</a>
+      </div>
+      <details>
+        <summary>How do I get my PDF?</summary>
+        <p>After payment, follow the link back to the shop. Save the PDF from the download page.
+        If it does not open, <a href="../terms.html#contact">contact the shop</a> before paying again.</p>
+      </details>
+      <details>
+        <summary>Which pages should I print?</summary>
+        <p>Page 1 is the cover and page 2 is the guide. Print pages 3–{pack.pages} at actual size
+        on US Letter paper (8.5 × 11 inches). You can reprint for personal use.</p>
+      </details>
+    </div>
+  </article>"""
+    return page(pack.name + " Printable | Junk Journal PDF", description, body,
+                path=path, image=image, schema=schema)
 
-<h2>Payment &amp; pricing</h2>
-<p>All prices are listed in USD and charged as a one-time payment. Payments are processed by Waffo, acting as Merchant of Record, which handles payment processing and applicable sales tax/VAT. Prices are shown on each product's pricing section before checkout. We do not charge hidden fees.</p>
 
-<h2>Refunds</h2>
-<p>Due to the instant, non-returnable nature of digital files, all sales are final. If a file is damaged or you experience a download problem, contact us at the email below and we will provide a replacement or a refund at our discretion.</p>
+def write(path, text):
+    (ROOT / path).write_text(text, encoding="utf-8", newline="\n")
 
-<h2>License &amp; intellectual property</h2>
-<p>You may print and use the files for personal projects, journals, and gifts. You may not resell, redistribute, or claim the original artwork as your own. The vintage-style layouts in these files are originally generated and do not reproduce any third-party trademark or copyrighted work.</p>
 
-<h2>Contact</h2>
-<p>Questions about these terms: <a href="mailto:__EMAIL__">__EMAIL__</a>. We aim to respond within 1–2 business days.</p>
-</main>
-<footer><a href="index.html">Shop</a><a href="privacy.html">Privacy Policy</a></footer>
-</body></html>"""
+def card(pack):
+    num = pack.number
+    name = escape(pack.name)
+    return f"""      <article class="card">
+        <a class="preview" href="p/{num}.html">
+          <img src="assets/product_{num}.webp" alt="" width="1024" height="1024" loading="lazy">
+          <h3>{name}</h3>
+        </a>
+        <p class="spec">{pack.pages}-page PDF · {pack.sheets} artwork sheets</p>
+        <div class="actions">
+          <a href="p/{num}.html" aria-label="View pack details for {name}">View pack</a>
+          <a class="button buy" href="{checkout(pack)}" aria-label="Buy {name} for ${pack.price} USD via Waffo">Buy · ${pack.price} <span aria-hidden="true">→</span></a>
+        </div>
+      </article>"""
 
-with open(os.path.join(BASE, "terms.html"), "w", encoding="utf-8") as f:
-    f.write(TERMS_TPL.replace("__STYLE__", COMMON_STYLE).replace("__EMAIL__", EMAIL))
 
-PRIVACY_TPL = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Privacy Policy — Vintage Paper Co.</title>__STYLE__</head><body>
-<header><a href="index.html">&larr; Back to store</a></header>
-<main>
-<h1>Privacy Policy</h1>
-<p>Last updated: December 21, 2026</p>
-<p>This Privacy Policy explains what information is collected when you visit Vintage Paper Co. and make a purchase, and how it is used.</p>
+def home_page():
+    cards = "\n".join(card(pack) for pack in PACKS)
+    minimum = min(pack.price for pack in PACKS)
+    body = f"""  <div class="hero wrap">
+    <div>
+      <p class="kicker">Printable ephemera · Digital editions</p>
+      <h1>Vintage paper for <em>your journal.</em></h1>
+      <p>Start a travel diary with an old railway ticket or tuck a pressed flower beside an apothecary label. Print, cut and layer your own pages at home.</p>
+      <div class="actions">
+        <a class="button" href="#shop">Shop packs from ${minimum} USD <span aria-hidden="true">↓</span></a>
+        <a href="download-00.html">Try a free butterfly sheet</a>
+      </div>
+    </div>
+    <a class="cover" href="p/01.html">
+      <img src="assets/hero.jpg" alt="Botanical labels, scissors and lavender on a wooden table"
+           width="1000" height="1000" fetchpriority="high">
+      <span>№ 01 &nbsp; Botanical Apothecary Labels &nbsp; ↗</span>
+    </a>
+  </div>
+  <section id="bundle">
+    <div class="wrap offer">
+      <div>
+        <p class="kicker">Complete collection · Save {SAVING / TOTAL:.0%}</p>
+        <h2>All nine packs in one purchase</h2>
+        <p>Get {SHEETS} artwork sheets for ${BUNDLE_PRICE} instead of ${TOTAL} separately.
+        Download nine individual PDFs after payment.</p>
+        <p class="note">The files total {PAGES} pages including covers and guides.
+        The page count at checkout is out of date.</p>
+      </div>
+      <div>
+        <a class="button buy" href="{checkout()}">Get all nine · ${BUNDLE_PRICE} USD <span aria-hidden="true">→</span></a>
+        <p class="note">Save ${SAVING} · One-time payment<br>Waffo checkout shows <strong>Supper Swap</strong>.</p>
+      </div>
+    </div>
+  </section>
+  <section id="shop" class="wrap">
+    <p class="kicker">The print catalogue</p>
+    <h2>Choose a pack</h2>
+    <p>US Letter PDFs for personal use. Print as often as you like.</p>
+    <p class="note">One-time prices in USD. Waffo checkout shows the store name <strong>Supper Swap</strong>.</p>
+    <div class="grid">
+{cards}
+    </div>
+  </section>
+  <section id="how" class="wrap">
+    <div>
+      <p class="kicker">From screen to paper</p>
+      <h2>How it works</h2>
+      <p><a href="download-00.html">Start with a free test print</a></p>
+    </div>
+    <div>
+      <p><strong>1. Choose a design.</strong> Pick a pack or <a href="#bundle">get all nine</a>. These are digital files for personal use. Nothing ships by post.</p>
+      <p><strong>2. Save your files.</strong> After payment through Waffo, return to the shop and save each PDF. If a download fails, <a href="terms.html#contact">contact us</a> before paying again.</p>
+      <p><strong>3. Print at actual size.</strong> Use US Letter paper (8.5 × 11 inches). The artwork starts on page 3 in each paid pack. Cut out the pieces you like.</p>
+    </div>
+  </section>"""
+    return page("Vintage Printables for Junk Journals",
+                "Explore nine printable packs for journals and collage. Try a free butterfly sheet or download "
+                f"all {SHEETS} artwork sheets for ${BUNDLE_PRICE}. Personal use, US Letter PDFs.", body)
 
-<h2>Information we collect</h2>
-<ul>
-<li><strong>Contact information:</strong> the email address you provide at checkout or when contacting us.</li>
-<li><strong>Payment information:</strong> payments are processed by Waffo (Merchant of Record). We do not store your full card details. Billing data is handled securely by Waffo under its own privacy policy.</li>
-<li><strong>Usage data:</strong> basic, non-identifying analytics may be collected to understand which products visitors are interested in.</li>
-</ul>
 
-<h2>How we use information</h2>
-<p>We use your email to deliver your purchase, respond to support requests, and — only if you opted in — send occasional updates about new products. We do not sell your personal information to third parties.</p>
+def sample_page():
+    pack = SAMPLE_PACK
+    body = f"""  <article class="product sample wrap">
+    <div class="info">
+      <p class="kicker">Free sample · No checkout</p>
+      <h1>Six butterfly specimen cards</h1>
+      <p>Try one sheet from the Butterfly &amp; Insect Specimens pack. The PDF has two pages.
+      Print <strong>page 2</strong> at actual size on US Letter paper.</p>
+      <a class="button" href="downloads/00_Free_Sample.pdf" download>Download free PDF <span aria-hidden="true">↓</span></a>
+      <p class="note">No email or card required. For personal use.</p>
+      <p><a href="downloads/00_Free_Sample.pdf#page=2">Open the PDF in your browser</a></p>
+    </div>
+    <div class="upgrade">
+      <a href="p/{pack.number}.html"><img src="assets/product_{pack.number}.webp" width="1024" height="1024"
+        alt="View the Butterfly and Insect Specimens pack"></a>
+      <div>
+        <p class="kicker">The full pack</p>
+        <h2>{escape(pack.name)}</h2>
+        <p>{pack.sheets} artwork sheets including the sample, plus a cover and guide.</p>
+        <a class="button buy" href="{checkout(pack)}">Buy full pack · ${pack.price} USD <span aria-hidden="true">→</span></a>
+        <p class="note">Pay once. Waffo lists <strong>Supper Swap</strong> at checkout.</p>
+      </div>
+    </div>
+  </article>"""
+    return page("Free Printable Butterfly Specimen Cards",
+                "Print six butterfly specimen cards on one US Letter sheet. A free PDF for your journal, no checkout required.",
+                body, path="download-00.html", image=f"product_{pack.number}.png")
 
-<h2>Data retention &amp; your rights</h2>
-<p>You may request access to, correction of, or deletion of your personal data at any time by emailing us. We retain order records only as long as needed to provide support and comply with legal and tax obligations.</p>
 
-<h2>Cookies</h2>
-<p>This site uses only essential cookies required for basic functionality and checkout. No advertising or cross-site tracking cookies are used.</p>
+def main():
+    write("index.html", home_page())
+    write("download-00.html", sample_page())
+    paths = ["", "terms.html", "privacy.html", "download-00.html"]
+    for pack in PACKS:
+        path = f"p/{pack.number}.html"
+        write(path, product(pack))
+        paths.append(path)
+    entries = "".join(f"  <url><loc>{SITE}{path}</loc></url>\n" for path in paths)
+    write("sitemap.xml", '<?xml version="1.0" encoding="UTF-8"?>\n'
+          '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+          + entries + "</urlset>\n")
 
-<h2>Contact</h2>
-<p>For privacy requests: <a href="mailto:__EMAIL__">__EMAIL__</a>. We aim to respond within 1–2 business days.</p>
-</main>
-<footer><a href="index.html">Shop</a><a href="terms.html">Terms of Service</a></footer>
-</body></html>"""
 
-with open(os.path.join(BASE, "privacy.html"), "w", encoding="utf-8") as f:
-    f.write(PRIVACY_TPL.replace("__STYLE__", COMMON_STYLE).replace("__EMAIL__", EMAIL))
-
-# Keep paid PDFs out of search indexes so buyers cannot bypass checkout.
-with open(os.path.join(BASE, "robots.txt"), "w", encoding="utf-8") as f:
-    f.write("User-agent: *\nDisallow: /download\nSitemap: %s/sitemap.xml\n" % SITE_BASE)
-
-with open(os.path.join(BASE, "sitemap.xml"), "w", encoding="utf-8") as f:
-    f.write('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n')
-    for path in ("", "terms.html", "privacy.html"):
-        f.write("  <url><loc>%s/%s</loc></url>\n" % (SITE_BASE, path))
-    f.write("</urlset>\n")
-
-print("Generated HTML:", [f for f in os.listdir(BASE) if f.endswith('.html')])
-print("Assets:", len(os.listdir(ASSETS)), "files")
-print("Products:", len(rows))
+if __name__ == "__main__":
+    main()
