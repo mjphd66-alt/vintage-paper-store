@@ -75,3 +75,33 @@ shop.example {
 ```
 
 Before switching traffic, check the shop origin, canonical URLs, payment provider domain approval, support address, independent backups and rollback process. Keep old receipts and support available through the transition. Reconcile earlier orders against merchant records before issuing replacement access. Never infer a right to download from a return URL or a screenshot.
+
+## Cloudflare Worker option
+
+This stateless HTTP service uses a private R2 bucket and a dedicated D1 database. Run it on the service paths in the Caddy example above, with the separately built storefront served at the same origin or a same-site sibling. Expose purchase controls only for the offers selected for release. Use HTTPS and keep caching disabled on service paths.
+
+### Offline verification
+
+Install the Python dependencies described above and use Node 24 or newer with Web Crypto and SQLite. The checks use temporary databases, throwaway signing keys, an in-process HTTP substitute and synthetic bytes. Both implementations consume the negative payment cases in `payment_cases.json`.
+
+```sh
+python -m unittest -v _fulfillment.test_service _fulfillment.test_worker
+```
+
+### Build one environment
+
+Prepare a private UTF-8 JSON object mapping each approved two-digit pack number to the lowercase SHA-256 of its final PDF. Confirm authorship, distribution rights, title, currency and tax-inclusive total before including a pack. Use separate synthetic PDFs and a second JSON object mapping the same offer keys to confirmed Test product IDs for sandbox verification. A complete collection also requires `--bundle`, all nine approved packs, and a `bundle` product mapping in Test.
+
+```sh
+python -m _fulfillment.build_worker /srv/build/sandbox --approved /srv/releases/sample.json --sandbox-products /srv/releases/test-products.json
+```
+
+The builder creates a new directory outside the checkout with only `index.mjs` and `schema.sql`. Production builds use the reviewed catalog and omit `--sandbox-products`. The mode is compiled into the module. An ID can occur in both catalogs. A [Waffo API key](https://docs.waffo.ai/api-reference/authentication) selects the actual environment. Keep accounts, secrets, databases and object storage isolated per installation.
+
+1. Bind `DB` to a new [D1 database](https://developers.cloudflare.com/d1/worker-api/prepared-statements/). Apply the supplied schema once before traffic. Bind `BUCKET` to a private [R2 bucket](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/) with no public domain. Use immutable objects named by each digest plus `.pdf`. Supply SHA-256 when putting each object. A missing checksum or mismatch blocks checkout and delivery. Retain prior objects for active receipts.
+2. Configure exact HTTPS origins without trailing slashes in `SHOP_ORIGIN` and `DELIVERY_ORIGIN`. Set `WAFFO_STORE_ID` and `WAFFO_MERCHANT_ID` for that installation. Use protected runtime bindings for `WAFFO_PRIVATE_KEY` (merchant PKCS#8 RSA PEM), `WAFFO_WEBHOOK_KEY` (the matching registered HTTP endpoint SPKI RSA public PEM) and `TICKET_SECRET` (at least 32 random bytes in standard Base64). Keep all values outside source and command arguments.
+3. Deploy the generated module as the Worker entry point. Register the four [notification types](https://docs.waffo.ai/api-reference/webhooks) listed above with the matching environment. The provider must be able to POST to `/events` without interactive login or browser cookies. The Worker authenticates the exact request bytes using the provider signature. An owner-only preview cannot establish external callback reachability.
+4. Verify the API gateway returns the expected `X-Waffo-Environment` value for the session response, and confirm the signed payloads carry the expected product metadata, order reference and fixed USD totals. Any missing environment proof closes checkout. Test completion, interrupted checkout, delayed and repeated events, refunds, revoked access and a second browser before any production traffic. Keep the previous service available for earlier receipts. Do not move old browser cookies or reuse a previous ledger schema.
+5. Disable request-body and private URL logging. Monitor failed notifications by aggregate status, reconcile pending payments before retrying, and maintain backups and a retention policy. Each receipt pins its own document digests. Grant time is immutable, payment and session IDs are unique, and reversal records take precedence on each file request.
+
+The handler has no administrative grant or simulation route. Offline checks exercise the browser and notification protocols with local substitutes. They cannot establish that a live payment was made.

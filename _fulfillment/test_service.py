@@ -158,12 +158,8 @@ class Flow(unittest.TestCase):
     def test_invalid_payments_never_grant(self):
         self.start()
         self.post(self.checkout)
-        for wrong in [{"paymentStatus": "failed"}, {"orderStatus": "pending"}, {"currency": "EUR"},
-                      {"chargedAmount": "0.01"}, {"chargedAmount": None}, {"chargedAmount": "4.8e0"},
-                      {"productName": OFFERS["07"].title}, {"orderId": "ORD_different"},
-                      {"orderMetadata": {"catalogProduct": self.products["07"]}},
-                      {"listPrice": {"total": "1.00"}}, {"listPrice": {"total": "4.80", "discountAmount": "1.00"}},
-                      {"paymentId": "PAY_different"}]:
+        cases = Path(__file__).with_name("payment_cases.json")
+        for wrong in json.loads(cases.read_text(encoding="utf-8")):
             with self.subTest(fields=list(wrong)):
                 event = {**self.paid, "data": {**self.paid["data"], **wrong}}
                 self.assertEqual(self.post(event), 400)
