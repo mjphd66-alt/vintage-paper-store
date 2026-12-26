@@ -103,10 +103,14 @@ class Flow(unittest.TestCase):
             "orderId": order, "paymentId": payment, "orderMerchantExternalId": self.ref,
             "paymentStatus": "succeeded", "orderStatus": "completed", "currency": "USD",
             "orderMetadata": self.body["metadata"], "productName": offer.title,
-            "chargedAmount": price, "listPrice": {"total": price, "listTotal": price, "discountAmount": "0.00"}}}
+            "productMetadata": {"series": "sample"}, "paymentDate": "2026-01-01",
+            "paymentTimestamp": "2026-01-01T00:00:00.000Z", "chargedAmount": price,
+            "listPrice": {"subtotal": price, "taxAmount": "0", "total": price,
+                          "listTotal": price, "discountAmount": "0.00"}}}
 
     def post(self, event, *, age=0, tamper=False, client=None):
-        raw = json.dumps({"storeId": "STO_fixture", "mode": "test", **event}).encode()
+        raw = json.dumps({"storeId": "STO_fixture", "mode": "test", "storeName": "Sample",
+                          "timestamp": "2026-01-01T00:00:00.000Z", "id": event["eventId"], **event}).encode()
         stamp = str(int((time.time() - age) * 1000))
         sig = self.signer.sign(stamp.encode() + b"." + raw, padding.PKCS1v15(), hashes.SHA256())
         header = f"t={stamp},v1={base64.b64encode(sig).decode()}"
@@ -162,7 +166,8 @@ class Flow(unittest.TestCase):
         for wrong in json.loads(cases.read_text(encoding="utf-8")):
             with self.subTest(fields=list(wrong)):
                 event = {**self.paid, "data": {**self.paid["data"], **wrong}}
-                self.assertEqual(self.post(event), 400)
+                self.assertEqual(self.post(event), 202)
+                self.assertIn("Payment needs review", self.receipt().text)
                 self.assertEqual(self.receipt().status_code, 202)
         self.assertEqual(self.post(self.paid), 200)
         self.assertEqual(len(self.tickets()), 1)
@@ -239,7 +244,15 @@ class Flow(unittest.TestCase):
             for early in [False, True]:
                 self.start()
                 reversal = {"eventType": kind, "eventId": secrets.token_hex(16),
-                            "data": {"orderId": self.paid["data"]["orderId"]}}
+                            "data": {"orderId": self.paid["data"]["orderId"],
+                                     "paymentId": self.paid["eventId"], "currency": "USD"}}
+                if kind == "chargeback.filed":
+                    reversal["data"]["chargeback"] = {
+                        "chargebackId": reversal["eventId"], "status": "ACTION_REQUIRED",
+                        "lifeCycle": "FIRST_CYCLE", "currency": "USD", "disputedAmount": "1.00",
+                    }
+                else:
+                    reversal["data"].update(refundStatus="succeeded", refundedAmount="1.00")
                 if early:
                     self.post(reversal)
                 self.post(self.paid)
@@ -349,3 +362,129 @@ class Flow(unittest.TestCase):
         self.assertEqual(sum(p.count(SERVICE + "/buy/") for p in pages), 20)
         self.assertFalse(any("success_url=" in p for p in pages))
         self.assertFalse(any(p.suffix in {".py", ".sqlite3", ".pem"} for p in output.rglob("*")))
+
+    def test_signed_settlement_matrix(self):
+        cases = json.loads(Path(__file__).with_name("settlement_cases.json").read_text())
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                self.client = self.app.test_client()
+                self.start("05")
+                self.assertEqual(set(self.checkout["data"]), {"sessionId", "orderId", "status"})
+                self.assertNotIn("productId", self.paid["data"])
+                self.paid["data"].pop("chargedAmount")
+                self.paid["data"].update(case["data"])
+                self.assertEqual(self.post(self.checkout), 200)
+                if case["expect"] == "ready":
+                    self.assertEqual(self.post(self.paid), 200)
+                    with self.file(self.tickets()[0]) as response:
+                        self.assertEqual(response.data, b"%PDF-test-05")
+                else:
+                    self.assertEqual(self.post(self.paid), 202)
+                    self.assertIn("Payment needs review", self.receipt().text)
+                    self.assertEqual(self.file("no-ticket").status_code, 403)
+
+    def test_review_survives_restart_and_does_not_offer_another_charge(self):
+        self.start("05")
+        bad = {**self.paid, "data": {**self.paid["data"], "chargedAmount": "0.01"}}
+        for _ in range(2):
+            self.assertEqual(self.post(bad), 202)
+        db = sqlite3.connect(self.database)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("SELECT reason FROM payment_reviews").fetchall(), [("charge",)])
+        create_app()
+        with patch("time.time", return_value=time.time() + SESSION_LIFETIME + 1):
+            self.assertIn("Needs review", self.client.get(SERVICE + "/purchases").text)
+            review = self.receipt().text
+            self.assertIn("Do not pay again", review)
+            self.assertIn(self.ref[:12], review)
+            self.assertNotIn("Return to Waffo", review)
+            self.assertNotIn("Start a new checkout", review)
+            self.assertEqual(self.client.post(SERVICE + "/buy/05", headers={"Origin": SHOP}).location,
+                             "/receipt/" + self.ref)
+            self.assertEqual(self.client.post(SERVICE + "/buy/05", headers={"Origin": SERVICE},
+                                              data={"restart": self.ref}).status_code, 409)
+            self.assertEqual(self.api.call_count, 1)
+        self.assertEqual(self.post(self.checkout), 200)
+        self.assertEqual(self.receipt().status_code, 202)
+        self.assertEqual(self.post(self.paid), 200)
+        self.assertEqual(len(self.tickets()), 1)
+
+    def test_reference_and_metadata_are_not_interchangeable(self):
+        for change in [{"orderMerchantExternalId": None}, {"orderMetadata": {}},
+                       {"productId": self.products["02"]}, {"sessionId": "cs_elsewhere"}]:
+            self.client = self.app.test_client()
+            self.start("05")
+            bad = {**self.paid["data"], **change,
+                   "productMetadata": {"catalogProduct": self.products["05"]}}
+            self.assertEqual(self.post({**self.paid, "data": bad}), 202)
+            self.assertEqual(self.post(self.checkout), 200)
+            self.assertIn("Payment needs review", self.receipt().text)
+            self.assertEqual(self.file("invalid").status_code, 403)
+
+    def test_taxed_purchase_recovers_offline_in_either_order(self):
+        taxed = json.loads(Path(__file__).with_name("settlement_cases.json").read_text())[0]["data"]
+        for payment_first in (True, False):
+            self.client = self.app.test_client()
+            self.start("05")
+            self.paid["data"].update(taxed)
+            events = [self.paid, self.checkout] if payment_first else [self.checkout, self.paid]
+            for event in events:
+                self.assertEqual(self.post(event, age=1900, client=self.app.test_client()), 200)
+                if event == events[0]:
+                    self.assertEqual(self.receipt().status_code, 202)
+                    self.assertNotIn("Return to Waffo", self.receipt().text)
+                    self.assertEqual(self.file("pending").status_code, 403)
+            # Simulate a lost return navigation. Recover from the shop instead.
+            self.assertIn("Open receipt", self.client.get(SERVICE + "/purchases").text)
+            self.assertIn("Paid $6.16 USD, including $0.56 tax.", self.receipt().text)
+            self.assertEqual(self.client.post(SERVICE + "/buy/05", headers={"Origin": SHOP}).location,
+                             "/receipt/" + self.ref)
+            self.assertEqual(self.post(events[0]), 200)
+            with self.file(self.tickets()[0]) as response:
+                self.assertEqual(response.data, b"%PDF-test-05")
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_legacy_grants_and_partial_refund(self):
+        ticket = self.grant("05")[0]
+        # A previously granted receipt with only the old signed fields remains usable.
+        self.paid["data"]["listPrice"] = {"total": self.paid["data"]["chargedAmount"]}
+        self.assertEqual(self.post(self.paid, client=create_app().test_client()), 200)
+        reversal = {"eventType": "refund.failed", "eventId": "REF_partial",
+                    "data": {"orderId": self.paid["data"]["orderId"], "refundStatus": "failed",
+                             "paymentId": self.paid["eventId"], "refundedAmount": "0.50",
+                             "originalPayment": {"total": "5.60", "taxAmount": "0.00"}}}
+        self.assertEqual(self.post(reversal), 200)
+        with self.file(ticket) as response:
+            self.assertEqual(response.status_code, 200)
+        reversal["eventType"] = "refund.succeeded"
+        reversal["data"]["refundStatus"] = "succeeded"
+        for _ in range(2):
+            self.assertEqual(self.post(reversal), 200)
+        self.assertEqual(self.file(ticket).status_code, 410)
+
+    def test_incomplete_legacy_payment_needs_signed_reverification(self):
+        self.start("05")
+        db = sqlite3.connect(self.database)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("UPDATE sales SET payment=?,paid_order=? WHERE ref=?",
+                       (self.paid["eventId"], self.paid["data"]["orderId"], self.ref))
+            db.execute("INSERT INTO events VALUES('order.completed',?)", (self.paid["eventId"],))
+        self.assertEqual(self.post(self.checkout), 200)
+        self.assertIn("Payment needs review", self.receipt().text)
+        self.assertEqual(self.file("incomplete").status_code, 403)
+        self.assertEqual(self.post(self.paid), 200)
+        self.assertEqual(len(self.tickets()), 1)
+
+    def test_granted_legacy_receipt_has_no_invented_total(self):
+        self.start()
+        db = sqlite3.connect(self.database)
+        self.addCleanup(db.close)
+        order = self.paid["data"]["orderId"]
+        with db:
+            db.execute("UPDATE sales SET payment=?,paid_order=?,checkout_order=?,granted=? WHERE ref=?",
+                       (self.paid["eventId"], order, order, int(time.time()), self.ref))
+            db.execute("INSERT INTO events VALUES('order.completed',?)", (self.paid["eventId"],))
+        self.assertNotIn("Paid $", self.receipt().text)
+        with self.file(self.tickets()[0]) as response:
+            self.assertEqual(response.status_code, 200)

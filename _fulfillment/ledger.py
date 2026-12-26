@@ -1,6 +1,6 @@
 """Durable single-store ledger. No webhook bodies, buyer details or raw cookies."""
 from contextlib import contextmanager
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import re
 import sqlite3
@@ -28,28 +28,93 @@ def require(condition):
         raise ValueError("Notification mismatch")
 
 
-def identifier(value):
-    require(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", value))
-    return value
-
-
 def money(value):
-    require(isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}(\.[0-9]{1,2})?", value))
+    # USD display strings only. Never round a sub-cent amount into a match.
+    require(isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}(\.[0-9]{1,2}0{0,6})?", value))
     return Decimal(value)
 
 
-def match_payment(row, data, event):
+def pricing_issue(row, data):
+    if data.get("currency") != "USD":
+        return "currency"
     price = data.get("listPrice")
+    if not isinstance(price, dict):
+        return "price_fields"
+    try:
+        subtotal = money(price.get("subtotal"))
+        tax = money(price.get("taxAmount"))
+        total = money(price.get("total"))
+        charged = money(data.get("chargedAmount"))
+        if subtotal != money(row["usd"]) or subtotal <= 0:
+            return "catalog_price"
+        # Older notifications can omit both discount fields. Never infer a
+        # discount or a credit from a lower total or an absent actual charge.
+        if "listTotal" in price or "discountAmount" in price:
+            if money(price.get("discountAmount")) != 0 or money(price.get("listTotal")) != total:
+                return "discount"
+        if subtotal + tax != total:
+            return "tax_total"
+        if charged != total:
+            return "charge"
+        if "taxRate" in price or tax:
+            rate = price.get("taxRate")
+            if type(rate) not in (int, float) or not 0 <= rate <= 100:
+                return "tax_rate"
+            percent = Decimal(str(rate))
+            if percent.as_tuple().exponent < -6:
+                return "tax_rate"
+            expected = (subtotal * percent / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if tax != expected:
+                return "tax_rate"
+    except ValueError:
+        return "amount_format"
+    return None
+
+
+def event_issue(row, data, event, order, checkout):
+    if not order or not event:
+        return "identifier"
+    if row["checkout_order"] not in (None, order) or row["paid_order"] not in (None, order):
+        return "order_match"
+    for field, column in (("orderMerchantExternalId", "ref"), ("sessionId", "session"),
+                          ("productId", "product"), ("productName", "title")):
+        if field in data and data[field] != row[column]:
+            return "product_or_session"
+    if checkout:
+        if data.get("status") != "completed" or data.get("sessionId") != event:
+            return "checkout"
+        if "orderMetadata" not in data:
+            return None
     meta = data.get("orderMetadata")
-    require(isinstance(price, dict) and isinstance(meta, dict))
-    require(data.get("orderStatus") == "completed" and data.get("paymentStatus") == "succeeded")
-    require(meta.get("catalogProduct") == row["product"] and data.get("productName") == row["title"])
-    require(data.get("paymentId") == event and data.get("currency") == "USD")
-    # Fixed USD catalog. No discounts or local-currency conversions on this route.
-    total = money(price.get("total"))
-    require(money(data.get("chargedAmount")) == total == Decimal(row["usd"]))
-    require(money(price.get("discountAmount", "0")) == 0)
-    require(money(price.get("listTotal", price["total"])) == total)
+    if not isinstance(meta, dict) or meta.get("catalogProduct") != row["product"]:
+        return "catalog_binding"
+    if checkout:
+        return None
+    if data.get("productName") != row["title"]:
+        return "product_name"
+    if data.get("orderStatus") != "completed" or data.get("paymentStatus") != "succeeded":
+        return "payment_status"
+    if row["payment"] not in (None, event) or data.get("paymentId") != event:
+        return "payment_match"
+    return pricing_issue(row, data)
+
+
+def optional_id(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", value) else ""
+
+
+# A review is evidence of a signed notification, never permission to deliver.
+# A corrected, fully matched pair can resolve it without erasing the audit trail.
+RECEIPTS = """
+SELECT sales.*,
+    EXISTS(SELECT 1 FROM holds WHERE order_id=coalesce(sales.paid_order,sales.checkout_order)) AS blocked,
+    (granted IS NULL AND ((sales.payment IS NOT NULL AND proof.ref IS NULL)
+      OR EXISTS(SELECT 1 FROM payment_reviews r
+        WHERE r.ref=sales.ref OR r.order_id=coalesce(sales.paid_order,sales.checkout_order)))) AS review,
+    proof.tax_cents, proof.charged_cents
+FROM sales LEFT JOIN settlement_evidence proof
+    ON proof.ref=sales.ref AND proof.payment=sales.payment AND proof.order_id=sales.paid_order
+"""
 
 
 class Ledger:
@@ -57,6 +122,7 @@ class Ledger:
         self.path, self.store, self.mode = path, store, mode
         with self.transaction() as db:
             db.executescript(SCHEMA)
+            db.executescript(Path(__file__).with_name("reviews.sql").read_text(encoding="utf-8"))
             db.execute("INSERT OR IGNORE INTO identity VALUES(1,?,?)", (store, mode))
             require(tuple(db.execute("SELECT store,mode FROM identity").fetchone()) == (store, mode))
 
@@ -79,19 +145,15 @@ class Ledger:
 
     def lookup(self, ref):
         with self.transaction() as db:
-            return db.execute("""SELECT sales.*, EXISTS(
-                SELECT 1 FROM holds WHERE order_id = sales.paid_order
-                ) AS blocked FROM sales WHERE ref=?""", (ref,)).fetchone()
+            return db.execute(RECEIPTS + " WHERE sales.ref=?", (ref,)).fetchone()
 
     def recent(self, refs):
         if not refs:
             return []
         marks = ",".join("?" for _ in refs)
         with self.transaction() as db:
-            return db.execute(f"""SELECT sales.*, EXISTS(
-                SELECT 1 FROM holds WHERE order_id = sales.paid_order
-            ) AS blocked FROM sales WHERE ref IN ({marks})
-            ORDER BY granted IS NOT NULL DESC, created DESC, rowid DESC""", refs).fetchall()
+            return db.execute(RECEIPTS + f""" WHERE sales.ref IN ({marks})
+                ORDER BY granted IS NOT NULL DESC, created DESC, sales.rowid DESC""", refs).fetchall()
 
     def receive(self, envelope, now):
         require(isinstance(envelope, dict))
@@ -99,39 +161,63 @@ class Ledger:
         kind = envelope.get("eventType")
         require(isinstance(kind, str))
         if kind not in EVENTS:
-            return
-        event = identifier(envelope.get("eventId"))
+            return 200
         data = envelope.get("data")
         require(isinstance(data, dict))
-        order = identifier(data.get("orderId"))
+        order = optional_id(data.get("orderId"))
+        event = optional_id(envelope.get("eventId"))
         with self.transaction() as db:
-            if db.execute("SELECT 1 FROM events WHERE kind=? AND event=?", (kind, event)).fetchone():
-                return
+            if event and db.execute("SELECT 1 FROM events WHERE kind=? AND event=?", (kind, event)).fetchone():
+                # Old pending payments have no validated tax breakdown. They
+                # need a complete signed payment again, never just a late session.
+                if kind != "order.completed" or not db.execute("""
+                        SELECT 1 FROM sales s WHERE s.payment=? AND s.granted IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM settlement_evidence e WHERE e.ref=s.ref
+                          AND e.order_id=s.paid_order AND e.payment=s.payment)""", (event,)).fetchone():
+                    return 200
             if kind in {"refund.succeeded", "chargeback.filed"}:
-                # Holds win even if the provider sends the reversal first.
+                # Partial refunds and disputes pause the entire order. Their
+                # amounts describe the reversal, not a purchase to validate.
+                require(event and order)
                 db.execute("INSERT OR IGNORE INTO holds VALUES(?)", (order,))
             else:
-                if kind == "checkout.completed":
-                    require(data.get("status") == "completed" and event == data.get("sessionId"))
-                    row = db.execute("SELECT * FROM sales WHERE session=?", (event,)).fetchone()
+                checkout = kind == "checkout.completed"
+                if checkout:
+                    row = db.execute("SELECT * FROM sales WHERE session=?",
+                                     (optional_id(data.get("sessionId")) or event,)).fetchone()
                 else:
-                    reference = data.get("orderMerchantExternalId")
-                    if not isinstance(reference, str):
-                        return
-                    row = db.execute("SELECT * FROM sales WHERE ref=?", (reference,)).fetchone()
-                if row is None:
-                    return  # Other sales from this store do not belong to this service.
-                require(row["checkout_order"] in (None, order) and row["paid_order"] in (None, order))
-                ref = row["ref"]
-                if kind == "order.completed":
-                    match_payment(row, data, event)
-                    require(row["payment"] in (None, event))
-                    db.execute("UPDATE sales SET paid_order=?, payment=? WHERE ref=?", (order, event, ref))
+                    row = db.execute("SELECT * FROM sales WHERE ref=?",
+                                     (optional_id(data.get("orderMerchantExternalId")),)).fetchone()
+                if row is None and order:
+                    row = db.execute("SELECT * FROM sales WHERE checkout_order=? OR paid_order=?",
+                                     (order, order)).fetchone()
+                    reason = "unmatched_reference"
+                elif row is None:
+                    raise ValueError("Missing receipt and order")
                 else:
+                    reason = event_issue(row, data, event, order, checkout)
+                    if not reason and db.execute("""SELECT 1 FROM sales WHERE ref<>? AND
+                            (checkout_order=? OR paid_order=? OR payment=?)""",
+                            (row["ref"], order, order, None if checkout else event)).fetchone():
+                        reason = "order_match"
+                ref = row["ref"] if row else ""
+                if reason:
+                    db.execute("""INSERT OR IGNORE INTO payment_reviews
+                        (store,mode,ref,order_id,kind,event,reason,first_seen) VALUES(?,?,?,?,?,?,?,?)""",
+                        (self.store, self.mode, ref, order, kind, event, reason, now))
+                    return 202
+                if checkout:
                     db.execute("UPDATE sales SET checkout_order=? WHERE ref=?", (order, ref))
-                # Neither a return URL nor either notification alone can authorize a grant.
+                else:
+                    db.execute("""INSERT OR IGNORE INTO settlement_evidence VALUES(?,?,?,?,?)""",
+                               (ref, order, event, int(money(data["listPrice"]["taxAmount"]) * 100),
+                                int(money(data["chargedAmount"]) * 100)))
+                    db.execute("UPDATE sales SET paid_order=?, payment=? WHERE ref=?", (order, event, ref))
                 db.execute("""UPDATE sales SET granted=? WHERE ref=? AND granted IS NULL
                               AND checkout_order=paid_order AND payment IS NOT NULL
+                              AND EXISTS (SELECT 1 FROM settlement_evidence e WHERE e.ref=sales.ref
+                                AND e.order_id=sales.paid_order AND e.payment=sales.payment)
                               AND NOT EXISTS (SELECT 1 FROM holds WHERE order_id=paid_order)""",
                            (now, ref))
-            db.execute("INSERT INTO events VALUES(?,?)", (kind, event))
+            db.execute("INSERT OR IGNORE INTO events VALUES(?,?)", (kind, event))
+            return 200

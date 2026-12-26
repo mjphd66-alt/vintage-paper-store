@@ -26,7 +26,7 @@ Use different installations, keys, storage and HTTPS hostnames for test and prod
 | DELIVERY_FILES | Absolute path to a read-only, non-public volume. Place one file per SKU under the selected mode, named `pack-<SKU>.pdf`. Use synthetic files in test |
 | DELIVERY_STATE | Absolute path to a durable private directory writable by one service instance for SQLite |
 
-Production uses the storefront catalog. Test products must have the same display names and USD prices as the catalog. Configure fixed USD pricing without discounts or automatic currency conversion. A different total, missing charged amount or currency mismatch requires review. Check the merchant configuration before accepting purchases.
+Production uses the storefront catalog. Test products must have the same display names and USD prices as the catalog. Configure fixed USD pricing without discounts or automatic currency conversion. Treat the catalog USD amount as the price before sales tax. Missing settlement evidence and currency mismatches require review. Check the merchant configuration before accepting purchases.
 
 ## Test and cutover
 
@@ -47,7 +47,26 @@ Production uses the storefront catalog. Test products must have the same display
 5. Verify in Test that checkout opens, a paid purchase returns through **Done**, both signed events arrive, the correct documents open, and a refund suspends further downloads. Verify failure and retry handling before enabling production. [Checkout sessions](https://docs.waffo.ai/api-reference/endpoints/orders/create-checkout-session) and [API signing](https://docs.waffo.ai/api-reference/authentication)
 6. Preserve access for previous buyers. Keep a verified support process for existing orders, interrupted sessions and expired receipts. To roll back, restore the previous storefront artifact and keep the service available for outstanding purchases.
 
-A grant requires the same order ID on two signed events, the original session and reference, the selected product name and metadata, and a successful USD payment at the recorded price. The receipt is bound to the initiating browser for up to 24 hours. Download buttons expire after ten minutes and can be renewed from an active receipt. Repeated notifications do not extend access. Keep the ledger for the reconciliation and refund period required by the business, then purge it according to the retention policy.
+A grant requires the same order ID on two signed events, the original session and reference, the selected product name and metadata, and a successful USD payment reconciled against the recorded pre-tax price. The receipt is bound to the initiating browser for up to 24 hours. Download buttons expire after ten minutes and can be renewed from an active receipt. Repeated notifications do not extend access. Keep the ledger for the reconciliation and refund period required by the business, then purge it according to the retention policy.
+
+## Verify a one-time payment
+
+Use the [Waffo notification contract](https://docs.waffo.ai/api-reference/webhooks). Match the signed checkout event to the server-created session. Match the signed order event to the saved merchant reference, the catalog identifier carried in our checkout metadata and the saved product name. Both must identify the same order in the configured store and environment. A standalone product ID is optional. Product metadata cannot replace the order metadata. The checkout event needs no price or product fields.
+
+The fixed USD policy uses the following checks.
+
+- Compare the saved net price to `listPrice.subtotal`. Require the net plus `listPrice.taxAmount` to equal `listPrice.total` and the independently reported `chargedAmount`. Ignore deprecated amount aliases. Never substitute an expected price for a missing channel charge.
+- Require a numeric percentage for nonzero tax. Check supplied rates with up to six fractional digits against the signed tax, rounding half up to a cent. This is a conservative check on one item. A different rounding policy needs reconciliation. USD display strings may have trailing zeroes, but no sub-cent value.
+- When present, require both `listTotal` and `discountAmount`, an unchanged gross price and zero discount. Older notifications can omit both if all other amounts match. Hold credits, discounts, conversions and ambiguous totals for review.
+- A signed refund success or filed chargeback takes precedence, including a partial reversal. These events carry different amount fields. They do not grant access or extend a receipt. A failed refund does not block access.
+
+### Installation and reconciliation
+
+Back up the ledger first. Python adds the tables in `reviews.sql` on initialization. Include that file alongside the Python module. New Worker builds include them in their generated schema. For an existing Worker, apply only `reviews.sql` to the matching D1 database before updating the module. Keep the existing receipts, stored documents, origin and ticket configuration.
+
+An HTTP 202 on a verified but inconsistent notification acknowledges durable review storage. Monitor these records as well as HTTP errors. The review includes the first-seen time, a reason and identifiers needed for reconciliation. It contains no webhook body or contact information. Match the displayed reference prefix to the receipt in the protected ledger. An event missing its external reference can be correlated by order for review only. Reconcile against the provider before asking for a fresh signed delivery. Do not grant from a screenshot, a browser return or the reference prefix. Keep signed settlement evidence separate from unmatched notifications. A receipt shows the verified gross charge and tax when that evidence is available.
+
+An already granted receipt retains its original expiration. A pre-upgrade payment waiting for the other event has no independently verified breakdown. It remains on hold until a complete signed payment is matched again. Keep historical review entries for the reconciliation period. Treat a later valid grant or reversal separately when triaging them. Use the existing support process for unmatched orders or expired sessions.
 
 ## Recover a checkout
 
@@ -82,7 +101,7 @@ This stateless HTTP service uses a private R2 bucket and a dedicated D1 database
 
 ### Offline verification
 
-Install the Python dependencies described above and use Node 24 or newer with Web Crypto and SQLite. The checks use temporary databases, throwaway signing keys, an in-process HTTP substitute and synthetic bytes. Both implementations consume the negative payment cases in `payment_cases.json`.
+Install the Python dependencies described above and use Node 24 or newer with Web Crypto and SQLite. The checks use temporary databases, throwaway signing keys, an in-process HTTP substitute and synthetic bytes. Both implementations consume the shared payment and settlement cases in `payment_cases.json` and `settlement_cases.json`.
 
 ```sh
 python -m unittest -v _fulfillment.test_service _fulfillment.test_worker
@@ -90,7 +109,7 @@ python -m unittest -v _fulfillment.test_service _fulfillment.test_worker
 
 ### Build one environment
 
-Prepare a private UTF-8 JSON object mapping each approved two-digit pack number to the lowercase SHA-256 of its final PDF. Confirm authorship, distribution rights, title, currency and tax-inclusive total before including a pack. Use separate synthetic PDFs and a second JSON object mapping the same offer keys to confirmed Test product IDs for sandbox verification. A complete collection also requires `--bundle`, all nine approved packs, and a `bundle` product mapping in Test.
+Prepare a private UTF-8 JSON object mapping each approved two-digit pack number to the lowercase SHA-256 of its final PDF. Confirm authorship, distribution rights, title, currency and pre-tax price before including a pack. Use separate synthetic PDFs and a second JSON object mapping the same offer keys to confirmed Test product IDs for sandbox verification. A complete collection also requires `--bundle`, all nine approved packs, and a `bundle` product mapping in Test.
 
 ```sh
 python -m _fulfillment.build_worker /srv/build/sandbox --approved /srv/releases/sample.json --sandbox-products /srv/releases/test-products.json
@@ -101,7 +120,7 @@ The builder creates a new directory outside the checkout with only `index.mjs` a
 1. Bind `DB` to a new [D1 database](https://developers.cloudflare.com/d1/worker-api/prepared-statements/). Apply the supplied schema once before traffic. Bind `BUCKET` to a private [R2 bucket](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/) with no public domain. Use immutable objects named by each digest plus `.pdf`. Supply SHA-256 when putting each object. A missing checksum or mismatch blocks checkout and delivery. Retain prior objects for active receipts.
 2. Configure exact HTTPS origins without trailing slashes in `SHOP_ORIGIN` and `DELIVERY_ORIGIN`. Set `WAFFO_STORE_ID` and `WAFFO_MERCHANT_ID` for that installation. Use protected runtime bindings for `WAFFO_PRIVATE_KEY` (merchant PKCS#8 RSA PEM), `WAFFO_WEBHOOK_KEY` (the matching registered HTTP endpoint SPKI RSA public PEM) and `TICKET_SECRET` (at least 32 random bytes in standard Base64). Keep all values outside source and command arguments.
 3. Deploy the generated module as the Worker entry point. Register the four [notification types](https://docs.waffo.ai/api-reference/webhooks) listed above with the matching environment. The provider must be able to POST to `/events` without interactive login or browser cookies. The Worker authenticates the exact request bytes using the provider signature. An owner-only preview cannot establish external callback reachability.
-4. Verify the API gateway returns the expected `X-Waffo-Environment` value for the session response, and confirm the signed payloads carry the expected product metadata, order reference and fixed USD totals. Any missing environment proof closes checkout. Test completion, interrupted checkout, delayed and repeated events, refunds, revoked access and a second browser before any production traffic. Keep the previous service available for earlier receipts. Do not move old browser cookies or reuse a previous ledger schema.
+4. Verify the API gateway returns the expected `X-Waffo-Environment` value for the session response, and confirm the signed payloads carry the expected order metadata, order reference and complete USD settlement breakdown. Any missing environment proof closes checkout. Test completion, interrupted checkout, delayed and repeated events, refunds, revoked access and a second browser before any production traffic. Keep the previous service available for earlier receipts. Keep existing ledgers on their original service and migrate each one in place only after testing.
 5. Disable request-body and private URL logging. Monitor failed notifications by aggregate status, reconcile pending payments before retrying, and maintain backups and a retention policy. Each receipt pins its own document digests. Grant time is immutable, payment and session IDs are unique, and reversal records take precedence on each file request.
 
 The handler has no administrative grant or simulation route. Offline checks exercise the browser and notification protocols with local substitutes. They cannot establish that a live payment was made.

@@ -81,13 +81,16 @@ async function start(sku = "05") {
   assert.equal(row.sku, sku)
   assert.equal(row.product, "PROD_sample" + sku)
   const orderId = "ORD_sample" + attempts, paymentId = "PAY_sample" + attempts
-  const event = { mode: "test", storeId: env.WAFFO_STORE_ID }
-  const checkout = { ...event, eventType: "checkout.completed", eventId: row.session,
+  const event = { mode: "test", storeId: env.WAFFO_STORE_ID, storeName: "Sample", timestamp: "2026-01-01T00:00:00.000Z" }
+  const checkout = { ...event, id: row.session, eventType: "checkout.completed", eventId: row.session,
     data: { orderId, sessionId: row.session, status: "completed" } }
-  const paid = { ...event, eventType: "order.completed", eventId: paymentId, data: {
+  const paid = { ...event, id: paymentId, eventType: "order.completed", eventId: paymentId, data: {
     orderId, paymentId, currency: "USD", paymentStatus: "succeeded", orderStatus: "completed",
     orderMetadata: { catalogProduct: row.product }, orderMerchantExternalId: row.ref,
-    productName: row.title, chargedAmount: row.usd, listPrice: { total: row.usd, listTotal: row.usd, discountAmount: "0.00" }
+    productName: row.title, productMetadata: { series: "sample" },
+    paymentDate: "2026-01-01", paymentTimestamp: "2026-01-01T00:00:00.000Z",
+    chargedAmount: row.usd, listPrice: { subtotal: row.usd, taxAmount: "0", total: row.usd,
+      listTotal: row.usd, discountAmount: "0.00" }
   } }
   const reversal = { ...event, eventType: "refund.succeeded", eventId: "REF_sample" + attempts, data: { orderId } }
   const receipt = (who = cookie) => request("/receipt/" + row.ref, who)
@@ -128,15 +131,15 @@ assert.match(await (await sale.receipt()).text(), /Reopen the same checkout/)
 assert.equal((await buy("05", cookie)).headers.get("Location"), receiptPath)
 assert((await (await request("/purchases", cookie)).text()).includes(row.ref))
 assert(!(await (await request("/purchases", other.cookie)).text()).includes(row.ref))
-assert.equal(await send({ ...checkout, eventId: "cs_wrong" }), 400)
-assert.equal(await send({ ...checkout, data: { ...checkout.data, status: "expired" } }), 400)
-assert.equal(await send({ ...checkout, data: { ...checkout.data, orderMerchantExternalId: other.row.ref } }), 400)
-assert.equal(await send({ ...checkout, data: { ...checkout.data, productId: other.row.product } }), 400)
+assert.equal(await send({ ...checkout, eventId: "cs_wrong" }), 202)
+assert.equal(await send({ ...checkout, data: { ...checkout.data, status: "expired" } }), 202)
+assert.equal(await send({ ...checkout, data: { ...checkout.data, orderMerchantExternalId: other.row.ref } }), 202)
+assert.equal(await send({ ...checkout, data: { ...checkout.data, productId: other.row.product } }), 202)
 assert.equal(await send(checkout), 200)
-assert.equal(await send({ ...paid, data: { ...paid.data, sessionId: other.row.session } }), 400)
+assert.equal(await send({ ...paid, data: { ...paid.data, sessionId: other.row.session } }), 202)
 assert.doesNotMatch(await (await sale.receipt()).text(), /Reopen the same checkout/)
 for (const wrong of cases) {
-  assert.equal(await send({ ...paid, data: { ...paid.data, ...wrong } }), 400)
+  assert.equal(await send({ ...paid, data: { ...paid.data, ...wrong } }), 202)
   assert.equal((await sale.receipt()).status, 202)
 }
 assert.equal(await send({ ...paid, mode: "prod" }), 400)
@@ -168,13 +171,21 @@ assert.equal((await sale.file(issued)).status, 410)
 const renewed = (await tickets(sale))[0]
 assert.equal((await sale.file(renewed)).status, 200)
 assert.equal((await sale.file(renewed.replace(/^05/, "01"))).status, 403)
+sale.reversal.data = { ...sale.reversal.data, refundStatus: "succeeded", refundedAmount: "0.50",
+  originalPayment: { total: row.usd, taxAmount: "0.00" }, paymentId: paid.eventId }
+assert.equal(await send({ ...sale.reversal, eventType: "refund.failed",
+  data: { ...sale.reversal.data, refundStatus: "failed" } }), 200)
+assert.equal((await sale.file(renewed)).status, 200)
 assert.equal(await send(sale.reversal), 200)
 assert.equal(await send(sale.reversal), 200)
 assert.equal(await send(paid), 200)
 assert.equal((await sale.file(renewed)).status, 404)
 assert.equal((await sale.receipt()).status, 404)
 
-assert.equal(await send({ ...other.reversal, eventType: "chargeback.filed" }), 200)
+assert.equal(await send({ ...other.reversal, eventType: "chargeback.filed", eventId: "CHB_sample",
+  data: { orderId: other.paid.data.orderId, paymentId: other.paid.eventId,
+    chargeback: { chargebackId: "CHB_sample", status: "ACTION_REQUIRED", disputedAmount: "0.90", currency: "USD" } }
+}), 200)
 assert.equal(await send(other.paid), 200)
 assert.equal(await send(other.checkout), 200)
 assert.equal((await other.receipt()).status, 404)
@@ -202,5 +213,120 @@ assert.equal((await bundle.file((await tickets(delayed))[0])).status, 403)
 clock += 86401000
 assert.equal((await bundle.receipt()).status, 404)
 assert.equal((await bundle.file(items[0])).status, 404)
+
+const settlements = JSON.parse(readFileSync(new URL("../settlement_cases.json", import.meta.url)))
+for (const test of settlements) {
+  const item = await start()
+  assert.deepEqual(Object.keys(item.checkout.data).sort(), ["orderId", "sessionId", "status"])
+  assert(!Object.hasOwn(item.paid.data, "productId"))
+  delete item.paid.data.chargedAmount
+  Object.assign(item.paid.data, test.data)
+  assert.equal(await send(item.checkout), 200)
+  if (test.expect === "ready") {
+    assert.equal(await send(item.paid), 200, test.name)
+    assert.equal(await (await item.file((await tickets(item))[0])).text(), "%PDF-sample-05")
+  } else {
+    assert.equal(await send(item.paid), 202, test.name)
+    assert.match(await (await item.receipt()).text(), /Payment needs review/)
+    assert.equal((await item.file("pending")).status, 403)
+  }
+}
+
+for (const fields of [{ orderMerchantExternalId: null }, { orderMetadata: {} }]) {
+  const item = await start()
+  Object.assign(item.paid.data, fields, { productMetadata: { catalogProduct: item.row.product } })
+  assert.equal(await send(item.paid), 202)
+  assert.equal(await send(item.checkout), 200)
+  assert.match(await (await item.receipt()).text(), /Payment needs review/)
+  assert.equal((await item.file("unavailable")).status, 403)
+}
+
+// The receipt write can fail after amount verification. Do not restart
+// checkout in that window. A signed retry must still be able to complete.
+const interrupted = await start()
+const failAfterProof = {
+  ...env, DB: { prepare(sql) {
+    if (sql.startsWith("UPDATE receipts")) throw new Error()
+    return statements.prepare(sql)
+  } }
+}
+assert.equal(await send(interrupted.paid, { config: failAfterProof }), 503)
+assert.match(await (await interrupted.receipt()).text(), /Payment needs review/)
+assert.equal((await interrupted.file("incomplete")).status, 403)
+assert.equal(await send(interrupted.checkout), 200)
+assert.equal((await interrupted.receipt()).status, 202)
+assert.equal(await send(interrupted.paid), 200)
+assert.equal((await tickets(interrupted)).length, 1)
+
+const pending = await start()
+const bad = { ...pending.paid, data: { ...pending.paid.data, chargedAmount: "0.01" } }
+assert.equal(await send(bad), 202)
+assert.equal(await send(bad), 202)
+clock += 1801000
+db.close()
+db = new DatabaseSync(join(folder, "offline.db"))
+const audit = db.prepare("SELECT reason FROM payment_reviews WHERE ref=?").all(pending.row.ref)
+assert.deepEqual(audit.map(v => v.reason), ["charge"])
+const review = await (await pending.receipt()).text()
+assert.match(review, /Do not pay again/)
+assert.doesNotMatch(review, /Start a new checkout|Reopen the same checkout/)
+assert(review.includes(pending.row.ref.slice(0, 12)))
+assert.match(await (await request("/purchases", pending.cookie)).text(), /Needs review/)
+const priorAttempts = attempts
+assert.equal((await buy("05", pending.cookie, "restart=" + pending.row.ref)).headers.get("Location"),
+  "/receipt/" + pending.row.ref)
+assert.equal(attempts, priorAttempts)
+assert.equal(await send(pending.checkout), 200)
+assert.equal((await pending.receipt()).status, 202)
+assert.equal(await send(pending.paid), 200)
+assert.equal((await pending.receipt()).status, 200)
+
+for (const paymentFirst of [true, false]) {
+  const offline = await start()
+  Object.assign(offline.paid.data, settlements[0].data)
+  const [first, last] = paymentFirst ? [offline.paid, offline.checkout] : [offline.checkout, offline.paid]
+  assert.equal(await send(first, { age: 1900 }), 200)
+  assert.equal((await offline.receipt()).status, 202)
+  assert.doesNotMatch(await (await offline.receipt()).text(), /Reopen the same checkout/)
+  assert.equal((await offline.file("incomplete")).status, 403)
+  assert.equal(await send(last, { age: 1900 }), 200)
+  assert.equal(await send(first), 200)
+  assert.match(await (await request("/purchases", offline.cookie)).text(), /Open receipt/)
+  assert((await (await offline.receipt()).text()).includes("Paid $6.16 USD, including $0.56 tax."))
+  const previous = attempts
+  assert.equal((await buy("05", offline.cookie)).headers.get("Location"), "/receipt/" + offline.row.ref)
+  assert.equal(attempts, previous)
+  assert.equal(await (await offline.file((await tickets(offline))[0])).text(), "%PDF-sample-05")
+}
+
+// A pre-migration grant must retain its original expiry and documents.
+const existing = await start()
+await send(existing.checkout)
+await send(existing.paid)
+const active = (await tickets(existing))[0]
+const fullSchema = readFileSync(join(folder, "schema.sql"), "utf8").replaceAll("\r\n", "\n")
+const migration = readFileSync(new URL("../reviews.sql", import.meta.url), "utf8").replaceAll("\r\n", "\n")
+assert(fullSchema.endsWith(migration))
+const incomplete = await start()
+await send(incomplete.paid)
+const saved = db
+db = new DatabaseSync(":memory:")
+db.exec(fullSchema.slice(0, -migration.length))
+const previous = saved.prepare("SELECT * FROM receipts WHERE ref=?").get(existing.row.ref)
+const columns = Object.keys(previous)
+db.prepare("INSERT INTO receipts VALUES (" + columns.map(() => "?").join(",") + ")").run(...Object.values(previous))
+const oldPending = saved.prepare("SELECT * FROM receipts WHERE ref=?").get(incomplete.row.ref)
+db.prepare("INSERT INTO receipts VALUES (" + columns.map(() => "?").join(",") + ")").run(...Object.values(oldPending))
+db.exec(migration)
+db.exec(migration)
+assert(!(await (await existing.receipt()).text()).includes("Paid $"))
+assert.equal(await send(incomplete.checkout), 200)
+assert.match(await (await incomplete.receipt()).text(), /Payment needs review/)
+assert.equal((await incomplete.file("pending")).status, 403)
+assert.equal(await send(incomplete.paid), 200)
+assert.equal((await tickets(incomplete)).length, 1)
+assert.equal(await (await existing.file(active)).text(), "%PDF-sample-05")
+assert.equal(db.prepare("SELECT granted FROM receipts WHERE ref=?").get(existing.row.ref).granted, previous.granted)
+saved.close()
 db.close()
 console.log("Worker checks passed")

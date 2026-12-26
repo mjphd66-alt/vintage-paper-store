@@ -3,7 +3,6 @@ import argparse
 import json
 from pathlib import Path
 import re
-from shutil import copyfile
 
 from .app import OFFERS, ROOT
 from .pancake import unique_fields
@@ -45,7 +44,9 @@ def build(destination, release, *, sandbox_products=None, bundle=False):
     source = (SOURCE / "handler.mjs").read_text(encoding="utf-8")
     destination.mkdir(exist_ok=False)
     (destination / "index.mjs").write_text(prelude + source, encoding="utf-8")
-    copyfile(SOURCE / "schema.sql", destination / "schema.sql")
+    schema = (SOURCE / "schema.sql").read_text(encoding="utf-8")
+    reviews = (SOURCE.parent / "reviews.sql").read_text(encoding="utf-8")
+    (destination / "schema.sql").write_text(schema + "\n--> statement-breakpoint\n" + reviews, encoding="utf-8")
 
 
 def load(path):

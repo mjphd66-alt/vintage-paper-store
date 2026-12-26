@@ -33,7 +33,7 @@ footer a { flex: 1 1 9rem; margin: 0; font-size: .88rem; }
 {% for item in purchases %}
 <section class="item">
   <strong>{{ item.title }}</strong>
-  <small>${{ item.usd }} USD · {{ "Ready to download" if item.granted else "Payment unconfirmed" }}</small>
+  <small>${{ item.usd }} USD before tax · {{ "Ready to download" if item.granted else "Needs review" if item.review else "Payment unconfirmed" }}</small>
   <a href="{{ url_for('receipt', ref=item.ref) }}">{{ "Open receipt" if item.granted else "Check status" }}</a>
 </section>
 {% endfor %}
@@ -42,7 +42,10 @@ footer a { flex: 1 1 9rem; margin: 0; font-size: .88rem; }
 {% endif %}
 {% elif status == "ready" %}
 <h1>Your printables are ready</h1>
-<p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD</small></p>
+<p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD before tax</small></p>
+{% if sale.charged_cents is not none %}
+<p>Paid ${{ "%.2f"|format(sale.charged_cents / 100) }} USD, including ${{ "%.2f"|format(sale.tax_cents / 100) }} tax.</p>
+{% endif %}
 <p>Save each PDF on this device. Your receipt works in this browser for 24 hours.
 If a download button expires after ten minutes, refresh this page.</p>
 {% for title, ticket in links %}
@@ -52,10 +55,19 @@ If a download button expires after ten minutes, refresh this page.</p>
 </form>
 {% endfor %}
 <small>Print from page 3 onward at actual size on US Letter paper. Personal use only.</small>
+{% elif status == "review" %}
+<h1>Payment needs review</h1>
+<p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD before tax</small></p>
+<p>We received a checkout update but could not verify all details. Do not pay again.</p>
+<p>Contact the shop with reference <strong>{{ sale.ref[:12] }}</strong>.
+Keep your payment receipt. Never send card details.</p>
+<a href="{{ url_for('receipt', ref=sale.ref) }}">Check again</a>
 {% elif status == "pending" %}
 <h1>Checking your payment</h1>
-<p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD · Payment unconfirmed</small></p>
-<p>If you submitted payment, wait a minute and check again. Keep this browser open.</p>
+<p class="item"><strong>{{ sale.title }}</strong><small>${{ sale.usd }} USD before tax · Payment unconfirmed</small></p>
+<p>If you submitted payment, do not pay again. Check again in a minute or return
+to My downloads in this browser. If still waiting, contact the shop with reference
+<strong>{{ sale.ref[:12] }}</strong>.</p>
 <a href="{{ url_for('receipt', ref=sale.ref) }}">Check again</a>
 {% if resume %}
 <p>Left before submitting payment? Reopen the same checkout.</p>
@@ -71,7 +83,7 @@ If a download button expires after ten minutes, refresh this page.</p>
 <h1>We can’t open this page</h1>
 <p>Return to your receipt in the browser you used for checkout and refresh the page.</p>
 {% endif %}
-{% if status != "ready" %}
+{% if status in ("library", "error") %}
 <p>If you’ve already paid, please don’t pay again. Keep your order reference handy.</p>
 {% endif %}
 <footer>

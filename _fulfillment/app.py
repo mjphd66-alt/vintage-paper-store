@@ -143,7 +143,7 @@ def create_app():
         for row in purchases():
             if row["sku"] != sku and not (row["granted"] and row["sku"] == "bundle"):
                 continue
-            if row["granted"] or row["paid_order"] or row["checkout_order"]:
+            if row["granted"] or row["paid_order"] or row["checkout_order"] or row["review"]:
                 return row
             if pending is None:
                 pending = row
@@ -152,11 +152,11 @@ def create_app():
         return pending
 
     def can_restart(row):
-        return (not row["paid_order"] and not row["checkout_order"]
+        return (not row["review"] and not row["paid_order"] and not row["checkout_order"]
                 and time.time() >= row["created"] + SESSION_LIFETIME)
 
     def resume_url(row):
-        if row["paid_order"] or row["checkout_order"] or can_restart(row):
+        if row["review"] or row["paid_order"] or row["checkout_order"] or can_restart(row):
             return None
         token = request.cookies.get("__Host-continue-" + row["ref"], "")
         try:
@@ -207,12 +207,12 @@ def create_app():
         except (ValueError, RecursionError):
             return "", 401
         try:
-            ledger.receive(event, now)
+            status = ledger.receive(event, now)
         except (ValueError, sqlite3.IntegrityError):
             return "", 400
         except sqlite3.OperationalError:
             return "", 503
-        return "", 200
+        return "", status
 
     def owned(ref):
         if not re.fullmatch(r"[a-zA-Z0-9_-]{32}", ref):
@@ -228,7 +228,7 @@ def create_app():
     def receipt(ref):
         row = owned(ref)
         if not row["granted"]:
-            return render_template("receipt.html", status="pending", sale=row,
+            return render_template("receipt.html", status="review" if row["review"] else "pending", sale=row,
                                    resume=resume_url(row), restart=can_restart(row)), 202
         links = [(OFFERS[n].title.removesuffix(" · Printable Pack"),
                   tickets.dumps([ref, row["payment"], n])) for n in OFFERS[row["sku"]].files]

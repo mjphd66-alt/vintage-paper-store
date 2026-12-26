@@ -28,9 +28,8 @@ function origin(value) {
   requireThat(url.protocol === "https:" && url.origin === value, 503)
   return value
 }
-function id(value) {
-  requireThat(typeof value === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value))
-  return value
+function optionalId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value) ? value : ""
 }
 async function rsa(pem, signing) {
   const type = signing ? "PRIVATE" : "PUBLIC"
@@ -90,55 +89,105 @@ async function signedEvent(request, env) {
   } catch { throw reply(400) }
 }
 function cents(value) {
-  requireThat(typeof value === "string" && /^\d{1,10}(?:\.\d{1,2})?$/.test(value))
+  if (typeof value !== "string" || !/^[0-9]{1,10}(?:\.[0-9]{1,2}0{0,6})?$/.test(value)) throw new TypeError()
   const [whole, part = ""] = value.split(".")
-  return Number(whole) * 100 + Number(part.padEnd(2, "0"))
+  return Number(whole) * 100 + Number(part.slice(0, 2).padEnd(2, "0"))
 }
-function matchPayment(row, data, payment) {
+function pricingIssue(row, data) {
+  if (data.currency !== "USD") return "currency"
   const p = data.listPrice
-  requireThat(data.paymentId === payment && data.orderStatus === "completed" && data.paymentStatus === "succeeded")
-  requireThat(data.currency === "USD" && data.productName === row.title && data.orderMetadata?.catalogProduct === row.product)
-  const total = cents(row.usd)
-  requireThat(total > 0 && cents(data.chargedAmount) === total && cents(p?.total) === total)
-  if (own(p, "discountAmount")) requireThat(cents(p.discountAmount) === 0)
-  if (own(p, "listTotal")) requireThat(cents(p.listTotal) === total)
+  if (!p || typeof p !== "object" || Array.isArray(p)) return "price_fields"
+  try {
+    const net = cents(p.subtotal), tax = cents(p.taxAmount)
+    const total = cents(p.total), charged = cents(data.chargedAmount)
+    if (net <= 0 || net !== cents(row.usd)) return "catalog_price"
+    if (own(p, "listTotal") || own(p, "discountAmount")) {
+      if (cents(p.discountAmount) !== 0 || cents(p.listTotal) !== total) return "discount"
+    }
+    if (net + tax !== total) return "tax_total"
+    if (charged !== total) return "charge"
+    if (own(p, "taxRate") || tax) {
+      const rate = p.taxRate
+      if (typeof rate !== "number" || rate < 0 || rate > 100 ||
+          !/^\d{1,3}(?:\.\d{1,6})?$/.test(String(rate))) return "tax_rate"
+      // Calculate in cents with a fixed-scale percentage. Round half up once.
+      const [whole, fraction = ""] = String(rate).split(".")
+      const units = BigInt(whole + fraction.padEnd(6, "0"))
+      if (BigInt(tax) !== (BigInt(net) * units + 50000000n) / 100000000n) return "tax_rate"
+    }
+  } catch { return "amount_format" }
+  return null
+}
+function issueFor(row, data, event, order, checkout) {
+  if (!order || !event) return "identifier"
+  if (row.order_id && row.order_id !== order) return "order_match"
+  for (const [field, column] of [["orderMerchantExternalId", "ref"], ["sessionId", "session"],
+    ["productId", "product"], ["productName", "title"]]) {
+    if (own(data, field) && data[field] !== row[column]) return "product_or_session"
+  }
+  if (checkout) {
+    if (data.status !== "completed" || data.sessionId !== event) return "checkout"
+    if (!own(data, "orderMetadata")) return null
+  }
+  if (data.orderMetadata?.catalogProduct !== row.product) return "catalog_binding"
+  if (checkout) return null
+  if (data.productName !== row.title) return "product_name"
+  if (data.orderStatus !== "completed" || data.paymentStatus !== "succeeded") return "payment_status"
+  if ((row.payment && row.payment !== event) || data.paymentId !== event) return "payment_match"
+  return pricingIssue(row, data)
 }
 async function receive(request, env) {
-  const { eventType: kind, eventId: event, data } = await signedEvent(request, env)
+  const envelope = await signedEvent(request, env)
+  const { eventType: kind, data } = envelope
   if (!["checkout.completed", "order.completed", "refund.succeeded", "chargeback.filed"].includes(kind)) return reply(200)
+  requireThat(data && typeof data === "object" && !Array.isArray(data))
   const store = env.WAFFO_STORE_ID
-  const order = id(data?.orderId)
-  id(event)
+  const order = optionalId(data.orderId), event = optionalId(envelope.eventId)
   if (kind === "refund.succeeded" || kind === "chargeback.filed") {
+    requireThat(order && event)
     await env.DB.prepare("INSERT OR IGNORE INTO reversals(store,mode,order_id) VALUES(?,?,?)")
       .bind(store, MODE, order).run()
     return reply(200)
   }
   const checkout = kind === "checkout.completed"
-  if (checkout) requireThat(data.sessionId === event && data.status === "completed")
-  else if (typeof data.orderMerchantExternalId !== "string") return reply(200)
   const selector = checkout ? "session" : "ref"
-  const row = await env.DB.prepare(`SELECT * FROM receipts WHERE store=? AND mode=? AND ${selector}=?`)
-    .bind(store, MODE, checkout ? event : data.orderMerchantExternalId).first()
-  if (!row) return reply(200)
-  if (own(data, "orderMerchantExternalId")) requireThat(data.orderMerchantExternalId === row.ref)
-  if (own(data, "sessionId")) requireThat(data.sessionId === row.session)
-  if (own(data, "productName")) requireThat(data.productName === row.title)
-  if (own(data, "productId")) requireThat(data.productId === row.product)
-  if (own(data, "orderMetadata")) requireThat(data.orderMetadata?.catalogProduct === row.product)
-  if (!checkout) matchPayment(row, data, event)
+  const value = checkout ? optionalId(data.sessionId) || event : optionalId(data.orderMerchantExternalId)
+  const row = await env.DB.prepare("SELECT * FROM receipts WHERE store=? AND mode=? AND " + selector + "=?")
+    .bind(store, MODE, value).first()
+  async function review(reason) {
+    requireThat(row || order)
+    await env.DB.prepare("INSERT OR IGNORE INTO payment_reviews " +
+      "(store,mode,ref,order_id,kind,event,reason,first_seen) VALUES(?,?,?,?,?,?,?,?)")
+      .bind(store, MODE, row?.ref || "", order, kind, event, reason, now()).run()
+    return reply(202)
+  }
+  if (!row) return review("unmatched_reference")
+  if (row.granted && row.order_id === order && !checkout && row.payment === event) return reply(200)
+  const issue = issueFor(row, data, event, order, checkout)
+  if (issue) return review(issue)
+  // Persist the verified amounts before the grant. If the second write
+  // fails, evidence alone gives no access and a retry can finish the update.
+  if (!checkout) {
+    await env.DB.prepare("INSERT OR IGNORE INTO settlement_evidence VALUES(?,?,?,?,?)")
+      .bind(row.ref, order, event, cents(data.listPrice.taxAmount), cents(data.chargedAmount)).run()
+  }
   // Both arrivals converge on a single row. The write rechecks order and payment
   // atomically. Replays cannot move the first grant time or clear a reversal.
   const updated = await env.DB.prepare(`UPDATE receipts SET
       order_id=?, resume_url=NULL, checked=max(checked,?), payment=coalesce(payment,?),
       granted=CASE WHEN granted IS NULL AND (checked=1 OR ?=1) AND (payment IS NOT NULL OR ? IS NOT NULL)
+        AND EXISTS(SELECT 1 FROM settlement_evidence e WHERE e.ref=receipts.ref
+          AND e.order_id=? AND e.payment=coalesce(receipts.payment,?))
         AND NOT EXISTS(SELECT 1 FROM reversals WHERE store=? AND mode=? AND order_id=?)
         THEN ? ELSE granted END
       WHERE ref=? AND (order_id IS NULL OR order_id=?) AND (? IS NULL OR payment IS NULL OR payment=?)
+      AND NOT EXISTS (SELECT 1 FROM receipts other WHERE other.ref<>? AND
+        (other.order_id=? OR other.payment=?))
       RETURNING ref`)
     .bind(order, Number(checkout), checkout ? null : event, Number(checkout), checkout ? null : event,
-      store, MODE, order, now(), row.ref, order, checkout ? null : event, event).first()
-  requireThat(updated)
+      order, checkout ? null : event, store, MODE, order, now(), row.ref, order, checkout ? null : event, event,
+      row.ref, order, checkout ? null : event).first()
+  if (!updated) return review("order_match")
   return reply(200)
 }
 
@@ -194,7 +243,14 @@ async function tickets(env, row) {
   }
   return forms.join("")
 }
-const recentQuery = `SELECT * FROM receipts r WHERE store=? AND mode=? AND owner=?
+const recentQuery = `SELECT r.*, proof.tax_cents, proof.charged_cents,
+  (r.granted IS NULL AND ((r.payment IS NOT NULL AND proof.ref IS NULL)
+    OR (r.payment IS NULL AND EXISTS(SELECT 1 FROM settlement_evidence e WHERE e.ref=r.ref))
+    OR EXISTS(SELECT 1 FROM payment_reviews v WHERE v.store=r.store AND v.mode=r.mode
+      AND (v.ref=r.ref OR v.order_id=r.order_id)))) AS review
+  FROM receipts r LEFT JOIN settlement_evidence proof
+    ON proof.ref=r.ref AND proof.payment=r.payment AND proof.order_id=r.order_id
+  WHERE store=? AND mode=? AND owner=?
   AND NOT EXISTS (SELECT 1 FROM reversals h WHERE h.store=r.store AND h.mode=r.mode AND h.order_id=r.order_id)
   AND coalesce(granted, created+${ttl})+${access}>?`
 function browserQuery(env, owner, suffix, ...args) {
@@ -212,7 +268,7 @@ async function download(request, env, row) {
   requireThat(valid && own(docs, pack), 403)
   const item = await document(env, docs[pack], true)
   // Consult D1 again after storage latency; do not cache a prior entitlement.
-  const current = await browserQuery(env, row.owner, " AND ref=?", row.ref).first()
+  const current = await browserQuery(env, row.owner, " AND r.ref=?", row.ref).first()
   requireThat(current?.payment === row.payment && current.granted && Number(deadline) > now(), 410)
   requireThat(item.body, 503)
   return reply(200, item.body, {
@@ -236,12 +292,22 @@ function page(env, status, title, content) {
     <a href="${env.SHOP_ORIGIN}/terms.html#contact">Contact the shop</a></footer></html>`,
   { "Content-Type": "text/html; charset=utf-8" })
 }
-const label = row => `<strong>${escape(row.title)}</strong> · $${escape(row.usd)} USD`
+const label = row => `<strong>${escape(row.title)}</strong> · $${escape(row.usd)} USD before tax`
 async function receipt(env, row) {
   if (row.granted) {
-    return page(env, 200, "Your printables are ready", `${label(row)}
+    const amount = row.charged_cents == null ? "" :
+      "<p>Paid $" + (row.charged_cents / 100).toFixed(2) + " USD, including $" + (row.tax_cents / 100).toFixed(2) + " tax.</p>"
+    return page(env, 200, "Your printables are ready", `${label(row)}${amount}
       <p>Save each PDF in this browser within 24 hours of confirmation.
       Refresh this receipt to renew the ten-minute download buttons.</p>${await tickets(env, row)}`)
+  }
+  const reference = "<strong>" + escape(row.ref.slice(0, 12)) + "</strong>"
+  if (row.review) {
+    return page(env, 202, "Payment needs review", label(row) +
+      "<p>We received a checkout update but could not verify all details. Do not pay again.</p>" +
+      "<p>Contact the shop with reference " + reference +
+      ". Keep your payment receipt. Never send card details.</p>" +
+      '<a href="/receipt/' + row.ref + '">Check again</a>')
   }
   let controls = ""
   if (!row.order_id && row.created + ttl > now() && row.resume_url) {
@@ -252,7 +318,7 @@ async function receipt(env, row) {
       <button>I haven’t paid · Start a new checkout</button></form>`
   }
   return page(env, 202, "Checking your payment", `${label(row)}
-    <p>If you submitted payment, do not pay again. Check back here in a minute or contact the shop.</p>
+    <p>If you submitted payment, do not pay again. Return to My downloads in this browser. If still waiting, contact the shop with reference ${reference}.</p>
     <a href="/receipt/${row.ref}">Check again</a>${controls}`)
 }
 
@@ -263,8 +329,8 @@ async function buy(request, env, sku, token, owner) {
   requireThat(own(OFFERS, sku), 404)
   const prior = await browserQuery(env, owner,
     ` AND (sku=? OR (sku='bundle' AND granted IS NOT NULL))
-      ORDER BY granted IS NOT NULL DESC, order_id IS NOT NULL DESC, created DESC, rowid DESC LIMIT 1`, sku).first()
-  if (prior && (!restart || restart !== prior.ref || prior.order_id || prior.created + ttl > now())) {
+      ORDER BY granted IS NOT NULL DESC, review DESC, r.order_id IS NOT NULL DESC, created DESC, r.rowid DESC LIMIT 1`, sku).first()
+  if (prior && (!restart || restart !== prior.ref || prior.review || prior.order_id || prior.created + ttl > now())) {
     return reply(303, null, { Location: "/receipt/" + prior.ref })
   }
   requireThat(!restart || prior?.ref === restart, 409)
@@ -304,14 +370,14 @@ async function handle(request, env) {
   if (request.method === "GET" && path === "/purchases") {
     const recent = await browserQuery(env, owner, " ORDER BY created DESC LIMIT 50").all()
     const links = recent.results.map(row => `<section>${label(row)}<br>
-      <a href="/receipt/${row.ref}">${row.granted ? "Open receipt" : "Check status"}</a></section>`)
+      <a href="/receipt/${row.ref}">${row.granted ? "Open receipt" : row.review ? "Needs review" : "Check status"}</a></section>`)
     return page(env, 200, "My downloads", links.join("") ||
       "No recent checkouts here. Try the same device and browser you used to pay.")
   }
   const match = /^\/(receipt|file)\/([A-Za-z0-9_-]{32})$/.exec(path)
   requireThat(match && request.method === (match[1] === "receipt" ? "GET" : "POST"), 404)
   if (post) requireThat(request.headers.get("Origin") === env.DELIVERY_ORIGIN, 403)
-  const row = await browserQuery(env, owner, " AND ref=?", match[2]).first()
+  const row = await browserQuery(env, owner, " AND r.ref=?", match[2]).first()
   requireThat(row, 404)
   return post ? download(request, env, row) : receipt(env, row)
 }
