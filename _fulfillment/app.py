@@ -251,7 +251,10 @@ def create_app():
         path = file_map[number]
         if path.is_symlink() or not path.is_file() or path.resolve().parent != files.resolve():
             abort(503)
-        return send_file(path, mimetype="application/pdf", as_attachment=True, etag=False,
-                         conditional=False, download_name=f"Vintage-Paper-{number}.pdf")
+        response = send_file(path, mimetype="application/pdf", as_attachment=True, etag=False,
+                             conditional=False, download_name=f"Vintage-Paper-{number}.pdf")
+        if response.status_code == 200:
+            ledger.note_response(ref, number, int(time.time()))
+        return response
 
     return app

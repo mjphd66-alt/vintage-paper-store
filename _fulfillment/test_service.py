@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from .app import ACCESS_SECONDS, OFFERS, TICKET_SECONDS, create_app
 from .build_static import build
 from .pancake import SESSION_LIFETIME, SESSION_PATH
+from .receipt_check import inspect_copy, render
 
 SHOP = "https://shop.example"
 SERVICE = "https://orders.example"
@@ -408,6 +409,35 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.receipt().status_code, 202)
         self.assertEqual(self.post(self.paid), 200)
         self.assertEqual(len(self.tickets()), 1)
+
+    def test_offline_receipt_check(self):
+        def check(key, offset=0):
+            now = int(time.time()) + offset
+            original = self.database.read_bytes()
+            result = inspect_copy(self.database, now)
+            self.assertEqual([entry.key for entry in result[2]], [key])
+            page = render(result, now)
+            self.assertIn('data-mode="test"', page)
+            self.assertNotIn(self.ref, page)
+            self.assertNotIn(self.session, page)
+            self.assertNotIn(self.paid["data"]["orderId"], page)
+            self.assertEqual(original, self.database.read_bytes())
+
+        self.start()
+        check("window")
+        incomplete = {**self.paid, "data": dict(self.paid["data"])}
+        del incomplete["data"]["orderMetadata"]
+        for _ in range(2):
+            self.assertEqual(self.post(incomplete), 202)
+        check("review")
+        self.assertEqual(self.post(self.paid), 200)
+        self.assertEqual(self.post(self.checkout), 200)
+        check("unseen")
+        check("expired", ACCESS_SECONDS + 1)
+        for _ in range(2):
+            with self.file(self.tickets()[0]) as response:
+                self.assertEqual(response.status_code, 200)
+        check("response")
 
     def test_reference_and_metadata_are_not_interchangeable(self):
         for change in [{"orderMerchantExternalId": None}, {"orderMetadata": {}},

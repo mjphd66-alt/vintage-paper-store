@@ -21,3 +21,11 @@ CREATE TABLE IF NOT EXISTS settlement_evidence (
     charged_cents INTEGER NOT NULL,
     PRIMARY KEY (ref, order_id, payment)
 );
+--> statement-breakpoint
+-- A prepared HTTP 200 is not proof of a completed transfer.
+CREATE TABLE IF NOT EXISTS file_responses (
+    ref TEXT NOT NULL,
+    pack TEXT NOT NULL,
+    first_at INTEGER NOT NULL,
+    PRIMARY KEY (ref, pack)
+);

@@ -157,9 +157,12 @@ assert.equal((await sale.file(issued, cookie, { ...env, TICKET_SECRET: "" })).st
 assert.equal((await sale.file(issued, other.cookie)).status, 404)
 assert.equal((await sale.file(issued, cookie, { ...env, BUCKET: { get: () => null } })).status, 503)
 assert.equal((await sale.file(issued, cookie, { ...env, BUCKET: { get: () => files.values().next().value } })).status, 503)
+const observations = () => db.prepare("SELECT count(*) AS n FROM file_responses WHERE ref=?").get(row.ref).n
+assert.equal(observations(), 0)
 assert.equal(await (await sale.file(issued)).text(), "%PDF-sample-05")
 const grant = () => db.prepare("SELECT granted FROM receipts WHERE ref=?").get(row.ref).granted
 const firstGrant = grant()
+assert.equal(observations(), 1)
 clock += 601000
 db.close()
 db = new DatabaseSync(join(folder, "offline.db"))
@@ -180,6 +183,7 @@ assert.equal(await send(sale.reversal), 200)
 assert.equal(await send(sale.reversal), 200)
 assert.equal(await send(paid), 200)
 assert.equal((await sale.file(renewed)).status, 404)
+assert.equal(observations(), 1)
 assert.equal((await sale.receipt()).status, 404)
 
 assert.equal(await send({ ...other.reversal, eventType: "chargeback.filed", eventId: "CHB_sample",

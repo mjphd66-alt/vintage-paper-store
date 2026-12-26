@@ -256,7 +256,7 @@ const recentQuery = `SELECT r.*, proof.tax_cents, proof.charged_cents,
 function browserQuery(env, owner, suffix, ...args) {
   return env.DB.prepare(recentQuery + suffix).bind(env.WAFFO_STORE_ID, MODE, owner, now(), ...args)
 }
-async function download(request, env, row) {
+async function download(request, env, row, ctx) {
   requireThat(row.granted && row.checked && row.payment, 403)
   const form = new URLSearchParams(new TextDecoder().decode(await limited(request, 1024)))
   const token = /^(\d{2})\.(\d{10})\.([A-Za-z0-9+/]{43}=)$/.exec(form.get("ticket"))
@@ -271,10 +271,20 @@ async function download(request, env, row) {
   const current = await browserQuery(env, row.owner, " AND r.ref=?", row.ref).first()
   requireThat(current?.payment === row.payment && current.granted && Number(deadline) > now(), 410)
   requireThat(item.body, 503)
-  return reply(200, item.body, {
+  const response = reply(200, item.body, {
     "Content-Type": "application/pdf",
     "Content-Disposition": `attachment; filename="printables-${pack}.pdf"`
   })
+  // Keep best-effort evidence off the critical path on Workers.
+  async function noteResponse() {
+    try {
+      await env.DB.prepare("INSERT OR IGNORE INTO file_responses VALUES(?,?,?)")
+        .bind(row.ref, pack, now()).run()
+    } catch { /* A missing observation cannot change access. */ }
+  }
+  if (ctx?.waitUntil) ctx.waitUntil(noteResponse())
+  else await noteResponse()
+  return response
 }
 function page(env, status, title, content) {
   return reply(status, `<!doctype html><html lang="en"><meta charset="utf-8">
@@ -350,7 +360,7 @@ async function buy(request, env, sku, token, owner) {
   return reply(303, null, { Location: url,
     "Set-Cookie": `__Host-paper=${token}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=${access + ttl}` })
 }
-async function handle(request, env) {
+async function handle(request, env, ctx) {
   const url = new URL(request.url)
   requireThat(url.origin === origin(env.DELIVERY_ORIGIN), 404)
   requireThat(/^STO_[A-Za-z0-9]+$/.test(env.WAFFO_STORE_ID), 503)
@@ -379,11 +389,11 @@ async function handle(request, env) {
   if (post) requireThat(request.headers.get("Origin") === env.DELIVERY_ORIGIN, 403)
   const row = await browserQuery(env, owner, " AND r.ref=?", match[2]).first()
   requireThat(row, 404)
-  return post ? download(request, env, row) : receipt(env, row)
+  return post ? download(request, env, row, ctx) : receipt(env, row)
 }
 const worker = {
-  async fetch(request, env) {
-    try { return await handle(request, env) }
+  async fetch(request, env, ctx) {
+    try { return await handle(request, env, ctx) }
     catch (error) {
       const status = error instanceof Response ? error.status : 503
       if (new URL(request.url).pathname === "/events") return reply(status)

@@ -1,5 +1,5 @@
 """Durable single-store ledger. No webhook bodies, buyer details or raw cookies."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import re
@@ -142,6 +142,14 @@ class Ledger:
             db.execute("""INSERT INTO sales(ref,session,browser,sku,product,title,usd,created)
                           VALUES(?,?,?,?,?,?,?,?)""",
                        (ref, session, browser, sku, offer.product, offer.title, str(offer.price), now))
+
+    def note_response(self, ref, pack, now):
+        # Optional evidence must never block a purchase on an older or busy database.
+        try:
+            with closing(sqlite3.connect(self.path, timeout=0)) as db, db:
+                db.execute("INSERT OR IGNORE INTO file_responses VALUES(?,?,?)", (ref, pack, now))
+        except sqlite3.Error:
+            pass
 
     def lookup(self, ref):
         with self.transaction() as db:
