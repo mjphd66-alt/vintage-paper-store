@@ -1,0 +1,26 @@
+query CompareOneReceipt($storeId: String!, $ref: String!) {
+  store(id: $storeId) { id }
+  onetimeOrders(
+    storeId: $storeId
+    filter: { orderMerchantExternalId: { eq: $ref } }
+    limit: 2
+  ) {
+    id
+    orderMerchantExternalId
+    status
+    currency
+    priceSnapshot { currency subtotal taxAmount total }
+  }
+  payments(
+    filter: { orderMerchantExternalId: { eq: $ref } }
+    limit: 2
+  ) {
+    id
+    orderId
+    orderMerchantExternalId
+    status
+    refundStatus
+    refunds { status }
+    snapshotAmountDetails { currency subtotal listTotal discountAmount taxAmount total }
+  }
+}

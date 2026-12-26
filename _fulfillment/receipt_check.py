@@ -1,6 +1,6 @@
 """Read one private, frozen SQLite copy. No service, network or merchant client."""
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -53,7 +53,8 @@ class Entry:
     matched: bool = False
 
 
-def inspect_copy(path, now):
+@contextmanager
+def open_copy(path):
     path = Path(path)
     if path.is_symlink() or not path.is_file() or any(
             Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
@@ -63,6 +64,11 @@ def inspect_copy(path, now):
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA temp_store=MEMORY")
         db.row_factory = sqlite3.Row
+        yield db
+
+
+def inspect_copy(path, now):
+    with open_copy(path) as db:
         return collect(db, now)
 
 
