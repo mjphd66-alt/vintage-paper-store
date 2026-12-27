@@ -65,9 +65,11 @@ def checkout(pack=None):
     return f"{STORE}{product}?success_url={success}"
 
 
-def page(title, description, content, *, path="", image="hero.jpg", schema=None):
+def page(title, description, content, *, path="", image="hero.jpg", schema=None, show_sample=False):
     base = "../" if path.startswith("p/") else ""
     home = base + "index.html" if path else ""
+    extra_link = (f'<a class="sample-link" href="{base}download-00.html">Free butterfly PDF</a>'
+                  if show_sample else f'<a href="{base}terms.html#contact">Order help</a>')
     title = escape(title) + " | Vintage Paper Co."
     description = escape(description)
     kind = "product" if schema else "website"
@@ -102,7 +104,7 @@ def page(title, description, content, *, path="", image="hero.jpg", schema=None)
   <nav aria-label="Store">
     <a href="{home}#shop">Shop packs</a>
     <a href="{home}#bundle">All nine</a>
-    <a class="sample-link" href="{base}download-00.html">Free sample</a>
+    {extra_link}
   </nav>
 </header>
 <main id="main">
@@ -142,6 +144,9 @@ def product(pack):
             "itemCondition": "https://schema.org/NewCondition",
         },
     }
+    has_sample = pack == SAMPLE_PACK
+    sample_link = ('\n        <a href="../download-00.html">Try a free butterfly sheet</a>'
+                   if has_sample else "")
     body = f"""  <article class="product wrap">
     <div class="art">
       <img src="../assets/product_{num}.webp" width="1024" height="1024"
@@ -155,8 +160,7 @@ def product(pack):
       <p class="note">Pay once. Waffo lists <strong>Supper Swap</strong> at checkout.</p>
       <p>{escape(pack.contents)}</p>
       <p class="note">Digital download for personal use. No physical items are shipped.</p>
-      <div class="links">
-        <a href="../download-00.html">Try a free butterfly sheet</a>
+      <div class="links">{sample_link}
         <a href="../index.html#bundle">All nine packs · ${BUNDLE_PRICE}</a>
       </div>
       <details>
@@ -172,7 +176,7 @@ def product(pack):
     </div>
   </article>"""
     return page(pack.name + " Printable | Junk Journal PDF", description, body,
-                path=path, image=image, schema=schema)
+                path=path, image=image, schema=schema, show_sample=has_sample)
 
 
 def write(path, text):
@@ -243,7 +247,7 @@ def home_page():
     <div>
       <p class="kicker">From screen to paper</p>
       <h2>How it works</h2>
-      <p><a href="download-00.html">Start with a free test print</a></p>
+      <p><a href="download-00.html">Print a free butterfly sheet</a></p>
     </div>
     <div>
       <p><strong>1. Choose a design.</strong> Pick a pack or <a href="#bundle">get all nine</a>. These are digital files for personal use. Nothing ships by post.</p>
@@ -253,7 +257,7 @@ def home_page():
   </section>"""
     return page("Vintage Printables for Junk Journals",
                 "Explore nine printable packs for journals and collage. Try a free butterfly sheet or download "
-                f"all {SHEETS} artwork sheets for ${BUNDLE_PRICE}. Personal use, US Letter PDFs.", body)
+                f"all {SHEETS} artwork sheets for ${BUNDLE_PRICE}. Personal use, US Letter PDFs.", body, show_sample=True)
 
 
 def sample_page():
